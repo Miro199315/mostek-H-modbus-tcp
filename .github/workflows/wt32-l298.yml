@@ -4,6 +4,7 @@ on:
     paths:
       - 'WT32_L298N_AS5600/**'
       - '.github/workflows/wt32-l298.yml'
+      - 'wt32-tests/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,6 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test motion recovery and completion
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Iwt32-tests/stubs wt32-tests/motion-recovery.cpp -o /tmp/wt32-motion-test
+          /tmp/wt32-motion-test
       - uses: arduino/setup-arduino-cli@v2
       - name: Install pinned ESP32 core and library
         run: |
@@ -22,3 +27,8 @@ jobs:
           arduino-cli lib install ArduinoJson@7.4.2
       - name: Compile WT32 module
         run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings all --output-dir build/wt32 WT32_L298N_AS5600
+      - name: Upload compiled application
+        uses: actions/upload-artifact@v4
+        with:
+          name: wt32-v44-build
+          path: build/wt32/*

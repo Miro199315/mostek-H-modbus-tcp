@@ -35,7 +35,7 @@
 #define DRYER_WIFI_NETWORKS "[]"
 #endif
 
-constexpr uint16_t FIRMWARE_VERSION = 430;
+constexpr uint16_t FIRMWARE_VERSION = 440;
 constexpr unsigned CLIENT_COUNT = 3;
 constexpr int NO_OWNER = -1, WEB_OWNER = 100, USB_OWNER = 101;
 constexpr uint32_t LEASE_MS = 1500;
@@ -201,11 +201,45 @@ void captureEncoderDiagnostic(bool valid) {
   const uint16_t reason = valid ? 0 : encoderFault;
   if (reason == loggedEncoderReason) return;
   loggedEncoderReason = reason;
-  journalEvent(valid ? 0 : 2, valid ? 201 : reason,
+  journalEvent(valid ? 0 : 1, valid ? 201 : reason,
     valid ? "Enkoder ponownie odpowiada prawidlowo." : encoderFaultText(),
-    valid ? "Odzyskano odczyt. Ruch wymaga nowego polecenia." :
+    valid ? "Odzyskano odczyt. Po krotkiej przerwie aktywne polecenie moze byc kontynuowane; po trwalym STOP wymagane nowe polecenie." :
       "Szczegoly: rejestr I2C, kod endTransmission i oczekiwana/odebrana liczba bajtow. Przyczyna elektryczna wymaga pomiaru.",
     -1);
+}
+
+void captureMotionCompletion() {
+  journalEvent(0, 220, "Dojazd zakonczony: pozycja potwierdzona trzema swiezymi odczytami.",
+    "PWM wylaczone, pozycja w tolerancji, bit AT_TARGET aktywny. Mozna zakonczyc sesje bez alarmu.", flapOwner);
+}
+
+uint32_t busResetCount = 0, lastBusResetAt = 0;
+
+bool recoverEncoderBus() {
+  Wire.end();
+  pinMode(17, INPUT_PULLUP);
+  digitalWrite(5, HIGH);
+  pinMode(5, OUTPUT_OPEN_DRAIN);
+  bool clockHigh = digitalRead(5) == HIGH;
+  for (unsigned pulse = 0; pulse < 9 && clockHigh && digitalRead(17) == LOW; ++pulse) {
+    digitalWrite(5, LOW); delayMicroseconds(5);
+    digitalWrite(5, HIGH);
+    unsigned wait = 0;
+    while (digitalRead(5) == LOW && ++wait < 20) delayMicroseconds(5);
+    if (digitalRead(5) == LOW) { clockHigh = false; break; }
+    delayMicroseconds(5);
+  }
+  if (clockHigh && digitalRead(5) == HIGH) {
+    digitalWrite(17, LOW); pinMode(17, OUTPUT_OPEN_DRAIN);
+    delayMicroseconds(5);
+    digitalWrite(17, HIGH); delayMicroseconds(5);
+  }
+  pinMode(17, INPUT_PULLUP);
+  pinMode(5, INPUT_PULLUP);
+  const bool initialized = Wire.begin(17, 5);
+  Wire.setClock(100000);
+  Wire.setTimeOut(20);
+  return initialized && clockHigh;
 }
 
 void serviceErrorJournal() {
@@ -294,12 +328,21 @@ bool ownerOnline(bool ethernet) { return ethernet ? ethOnline : wifiOnline; }
 // It continues monitoring motor leases while synchronous HTTP handles a slow client.
 void controlTask(void*) {
   controlWatchdog = watchdogReady && esp_task_wdt_add(nullptr) == ESP_OK;
+  uint32_t lastEncoderPollAt = millis() - ENCODER_INTERVAL_MS;
   for (;;) {
+    EncoderReading sample{};
+    bool acquired = false;
+    uint32_t now = millis();
+    if (now - lastEncoderPollAt >= ENCODER_INTERVAL_MS) {
+      lastEncoderPollAt = now;
+      rtcControlStage = 2;
+      sample = acquireEncoderReading();
+      acquired = true;
+    }
     rtcControlStage = 1;
     lockMotion();
-    const uint32_t now = millis();
-    rtcControlStage = 2;
-    sensorOK = readEncoder();
+    now = millis();
+    if (acquired) applyEncoderReading(sample, now);
     rtcControlStage = 3;
     if (maintenance || !driverReady) {
       haltAll();
@@ -341,7 +384,21 @@ void controlTask(void*) {
     }
     lastControlAt = millis();
     rtcControlStage = 4;
+    const bool resetBus = encoderFault == 1 && encoderFailures >= ENCODER_FAILURE_LIMIT &&
+      !moving && !maintenance && now - lastBusResetAt >= 5000;
+    if (resetBus) { lastBusResetAt = now; ++busResetCount; }
     unlockMotion();
+    if (resetBus) {
+      rtcControlStage = 2;
+      const bool recovered = recoverEncoderBus();
+      lockMotion();
+      journalEvent(recovered ? 0 : 1, 202,
+        recovered ? "Wykonano probe odblokowania I2C i ponowna inicjalizacje Wire." :
+                    "Proba odblokowania I2C: niski SCL lub nieudana inicjalizacja Wire.",
+        "Przywrocenie odczytu zostanie osobno potwierdzone kodem 201. Trwaly blad wymaga sprawdzenia polaczen i zasilania.",
+        -1);
+      unlockMotion();
+    }
     if (controlWatchdog) esp_task_wdt_reset();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
@@ -363,12 +420,12 @@ const char* sessionCloseText(uint16_t cause) {
 void closeSessionWithReason(unsigned index, uint16_t cause) {
   lockMotion();
   if (sessions[index].peer[0]) {
-    const bool controlled = flapOwner == int(index) || liftOwner == int(index);
+    const bool controlled = (flapOwner == int(index) && moving) || liftOwner == int(index);
     journalEvent(controlled ? 2 : 0, cause, sessionCloseText(cause),
       "Dane klienta i ostatniej ramki sa w szczegolach. Samo TCP nie rozstrzyga, czy klient sie zresetowal, zamknal aplikacje czy przerwano kabel.",
       index);
     if (liftOwner == int(index)) haltLift(true);
-    if (flapOwner == int(index)) {
+    if (flapOwner == int(index) && moving && !flapAtTarget()) {
       diagnosticSession = int(index);
       recordMotionFault(2, 11, sessionCloseText(cause), "Sesja sterujaca zamknieta. Ruch zatrzymany; wymagane nowe polecenie.");
       diagnosticSession = -1;
@@ -376,6 +433,7 @@ void closeSessionWithReason(unsigned index, uint16_t cause) {
       flapOwner = NO_OWNER;
     }
   }
+  if (flapOwner == int(index)) flapOwner = NO_OWNER;
   sessions[index].used = 0;
   sessions[index].peer[0] = 0;
   unlockMotion();
@@ -397,11 +455,10 @@ uint16_t registerValue(uint16_t reg) {
     case 5: return FIRMWARE_VERSION;
     case 6: return stagedTarget;
     case 7: return 0;
-    case 8: return sensorOK && calibrated ? uint16_t(constrain(lroundf(scaleReading() * 10), 0L, 100L)) : 0xFFFF;
-    case 9: return (driverReady ? 1 : 0) | (sensorOK ? 2 : 0) | (calibrated ? 4 : 0) |
-                   (moving ? 8 : 0) | ((!moving && calibrated && sensorOK &&
-                    fabsf(goalPosition - position) <= TOLERANCE) ? 16 : 0) |
-                   (motionFault ? 32 : 0) | (maintenance ? 64 : 0);
+    case 8: return encoderFresh() && calibrated ? uint16_t(constrain(lroundf(scaleReading() * 10), 0L, 100L)) : 0xFFFF;
+    case 9: return (driverReady ? 1 : 0) | (encoderFresh() ? 2 : 0) | (calibrated ? 4 : 0) |
+                   (moving ? 8 : 0) | (flapAtTarget() ? 16 : 0) |
+                   (motionFault ? 32 : 0) | (maintenance ? 64 : 0) | (encoderRecovering && !motionFault ? 128 : 0);
     case 10: return lroundf(maxSpeed * 10);
     case 11: return lroundf(acceleration * 10);
     case 12: return motionFault;
@@ -428,7 +485,7 @@ bool saveTuning() {
 }
 
 bool startFlap(float destination, int owner, bool ethernet) {
-  if (!driverReady || maintenance || moving || !calibrated || !sensorOK) return false;
+  if (!driverReady || maintenance || moving || !calibrated || !encoderFresh()) return false;
   char command[32];
   snprintf(command, sizeof(command), "GOTO %.2f", destination);
   motionCommand(command);
@@ -464,8 +521,8 @@ uint8_t applyRegisters(unsigned index, uint16_t address, uint16_t count, const u
   if (directionWritten && direction && (!liftArmed || liftOwner != int(index))) return 3;
   if (pwmWritten && !directionWritten && liftCommand && liftOwner != int(index)) return 6;
   if ((speed != lroundf(maxSpeed * 10) || accel != lroundf(acceleration * 10)) && moving) return 6;
-  if (command == 1 && (moving || !sensorOK || !calibrated)) return 6;
-  if ((command == 2 || command == 4) && (moving || !sensorOK || liftCommand || (directionWritten && direction))) return 6;
+  if (command == 1 && (moving || !encoderFresh() || !calibrated)) return 6;
+  if ((command == 2 || command == 4) && (moving || !encoderFresh() || liftCommand || (directionWritten && direction))) return 6;
   if (command == 4 && (!scaleCaptureActive || fabsf(position) < 1 || fabsf(position) > 350)) return 3;
   if (command == 3 && moving) return 6;
   const float oldSpeed = maxSpeed, oldAccel = acceleration;
@@ -477,8 +534,8 @@ uint8_t applyRegisters(unsigned index, uint16_t address, uint16_t count, const u
     return 6;
   }
   if (command == 2 || command == 4) {
-    sensorOK = readEncoder();
-    const bool saved = sensorOK && (command == 2 ? saveScaleZero() : saveScaleTen());
+    const bool haveEncoder = readEncoder();
+    const bool saved = haveEncoder && (command == 2 ? saveScaleZero() : saveScaleTen());
     if (!saved) { maxSpeed = oldSpeed; acceleration = oldAccel; return 4; }
   }
   if (command == 3 && !saveTuning()) { maxSpeed = oldSpeed; acceleration = oldAccel; return 4; }
@@ -719,7 +776,7 @@ void endFailedMaintenance() {
 const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Klapka suszarni</title>
 <style>body{font:17px system-ui;margin:24px auto;padding:0 16px;max-width:600px;background:#f5f6f4;color:#183426}section{background:white;padding:20px;border-radius:12px;margin:16px 0}label{display:block;margin:14px 0}input,button{font:inherit;padding:10px;box-sizing:border-box;max-width:100%}input{width:150px}button{cursor:pointer;margin:4px;background:#1c6042;color:white;border:0;border-radius:6px}#stop{background:#ad302a}#state{white-space:pre-line}#message{min-height:28px}#faultBox{background:#fff0ed;border:2px solid #ad302a;color:#76241d;padding:16px;border-radius:8px;margin-top:16px}#faultBox p{margin:8px 0}#faultDetails{font-size:14px}a{color:#1c6042}</style>
-<h1>Klapka suszarni <small>v4.3 Ethernet</small></h1><section><div id="state">Laczenie...</div>
+<h1>Klapka suszarni <small>v4.4 Ethernet</small></h1><section><div id="state">Laczenie...</div>
 <div id="faultBox" role="alert" hidden><strong id="faultText"></strong><p id="faultHint"></p><p id="faultDetails"></p></div></section>
 <section><label>Pozycja zadana [0–10] <input id="angle" type="number" min="0" max="10" step="0.1" value="5"></label>
 <button onclick="act('move')">Ustaw pozycje</button><button id="stop" onclick="act('stop')">STOP obu napedow</button>
@@ -823,7 +880,7 @@ async function poll() {
       `Tryb: ${state.manual ? "TEST BEZ ENKODERA" : "pozycjonowanie"}`,
       `Pozycja: ${state.scaleValid ? state.scale.toFixed(2) : "wymaga kalibracji lub odczytu enkodera"}`,
       `Cel: ${state.scaleTarget.toFixed(1)}`,
-      `AS5600: ${state.sensor ? 'OK' : state.encoderText}`,
+      `AS5600: ${state.sensor ? 'OK' : state.encoderRecovering ? 'chwilowa przerwa, PWM wylaczone, ponawiam odczyt' : state.encoderText}`,
       `Skala 0-10: ${state.calibrated ? 'zapisane' : 'wymaga kalibracji'}`,
       `Klapka: ${state.moving ? 'ruch' : 'postoj'} | PWM zadane: ${Math.round(state.pwm * 100 / 255)}%`,
       `Wyjscia: ${state.ready ? 'gotowe' : 'BLAD'} | OTA: ${state.maintenance ? 'aktualizacja' : 'postoj'}`,
@@ -1098,10 +1155,14 @@ void setupWeb() {
     state["target"] = target;
     state["scale"] = scaleReading();
     state["scaleTarget"] = scaleTarget;
-    state["scaleValid"] = sensorOK && calibrated;
+    state["scaleValid"] = encoderFresh() && calibrated;
     state["scaleZeroSaved"] = scaleZeroSaved;
     state["scaleMessage"] = scaleMessage;
-    state["sensor"] = sensorOK;
+    state["sensor"] = encoderFresh();
+    state["encoderRecovering"] = encoderRecovering && !motionFault;
+    state["encoderFailures"] = encoderFailures;
+    state["busResetCount"] = busResetCount;
+    state["atTargetConfirmed"] = flapAtTarget();
     state["calibrated"] = calibrated;
     state["moving"] = moving;
     state["manual"] = manualJog;
@@ -1109,7 +1170,7 @@ void setupWeb() {
     state["calibrationText"] = calibrationText;
     state["msLeft"] = msPerDegree[0];
     state["msRight"] = msPerDegree[1];
-    state["version"] = "4.3-ethernet";
+    state["version"] = "4.4-ethernet";
     state["fault"] = motionFault;
     state["faultReason"] = motionFaultReason;
     state["faultText"] = motionFaultText;
@@ -1165,7 +1226,7 @@ void setupWeb() {
       ok = true;
     } else if (action == "calleft" || action == "calright") {
       if (moving || liftCommand) responseText = "Najpierw STOP obu napedow.";
-      else if (!sensorOK) responseText = encoderFaultText();
+      else if (!encoderFresh()) responseText = encoderFaultText();
       else if (calibrated && ((action == "calright" && position + 8 > fmaxf(0, scaleSpan)) ||
                              (action == "calleft" && position - 8 < fminf(0, scaleSpan))))
         responseText = "Brak wolnego miejsca w zapisanym zakresie na test impulsow.";
@@ -1220,7 +1281,7 @@ void setupWeb() {
       if (!validMove) responseText = "Wpisz pozycje od 0 do 10, co 0,1.";
       else if (moving) responseText = "Klapka jest w ruchu. Zatrzymaj ja przed zadaniem nowej pozycji.";
       else if (!calibrated) responseText = "Zapisz oba konce skali: najpierw 0, nastepnie 10.";
-      else if (!sensorOK) responseText = encoderFaultText();
+      else if (!encoderFresh()) responseText = encoderFaultText();
       else {
         ok = startFlap(destination, WEB_OWNER, web.client().localIP() == ethernetIP);
         if (ok) journalEvent(0, 211, "Przyjeto polecenie pozycji klapki przez WWW.",
@@ -1245,8 +1306,7 @@ void setupWeb() {
     } else if (action == "zero" || action == "ten") {
       if (moving || liftCommand) responseText = "Zatrzymaj oba napedy przed zapisem punktu skali.";
       else {
-        sensorOK = readEncoder();
-        if (!sensorOK) responseText = encoderFaultText();
+        if (!readEncoder()) responseText = encoderFaultText();
         else {
           ok = action == "zero" ? saveScaleZero() : saveScaleTen();
           responseText = motionFault == 3 ? motionFaultText : scaleMessage;
@@ -1404,7 +1464,7 @@ void setup() {
                uint16_t(300 + int(reset)), resetReasonText(), resetHint, -1);
   lastJournalWriteAt = millis() - 500;
   serviceErrorJournal();
-  sensorOK = readEncoder();
+  applyEncoderReading(acquireEncoderReading(), millis());
   driverReady = pwmOK;
   if (!pwmOK) recordMotionFault(1, 13, "Nie udalo sie uruchomic wyjsc PWM.", "Sprawdz wybor plytki i konfiguracje GPIO. Napedy pozostaja zatrzymane.");
   setupWatchdog();
@@ -1440,7 +1500,7 @@ void setup() {
       Serial.println("Arduino OTA: blad.");
     });
   }
-  Serial.println("WT32 L298N + AS5600 v4.3 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
+  Serial.println("WT32 L298N + AS5600 v4.4 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
   Serial.println("AS5600 SDA17 SCL5; L298N IN1=32 IN2=33 IN3=14 IN4=4.");
   Serial.println("Skala 0-10 wymaga zapisania ZERO i TEN. USB 115200: pozycja 0..10, ZERO, TEN, STOP, STATUS.");
 }
@@ -1455,6 +1515,12 @@ void loop() {
   ethOnline = ethernet;
   wifiOnline = wireless;
   const bool busy = maintenance;
+  if (moving && !manualJog && flapOutputPwm && !encoderFresh()) {
+    recordMotionFault(1, 1, "Wylaczono PWM: brak swiezego odczytu enkodera przez 100 ms.",
+      "Niezalezny nadzor petli sieciowej wykryl przeterminowana pozycje. Sprawdz I2C i dziennik.");
+    stopFlap();
+    flapOwner = NO_OWNER;
+  }
   unlockMotion();
   rtcNetworkStage = 3;
   if (!busy && !rebootPending) serviceNetworkLifecycle(ethernet, wireless);

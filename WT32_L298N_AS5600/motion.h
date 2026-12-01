@@ -20,9 +20,26 @@ constexpr float MAX_ANGLE = 10.0f; // Set to actual mechanical travel before tes
 constexpr float TOLERANCE = 0.1f;
 constexpr uint32_t MOVE_TIMEOUT_MS = 60000;
 constexpr uint32_t STALL_TIMEOUT_MS = 1500;
+constexpr uint32_t ENCODER_INTERVAL_MS = 20;
+constexpr uint32_t ENCODER_FRESH_MS = 100;
+constexpr unsigned ENCODER_FAILURE_LIMIT = 3;
+constexpr uint32_t ENCODER_RECOVERY_MS = 200;
+struct EncoderReading {
+  bool valid = false, statusValid = false;
+  uint16_t raw = 0, reason = 1;
+  int16_t tx = -1;
+  uint8_t reg = 0, expected = 0, received = 0, status = 0;
+};
+bool encoderRecovering = false;
+unsigned encoderFailures = 0;
+uint32_t encoderRecoveryAt = 0;
+bool completionConfirmed = false;
+unsigned targetStableSamples = 0;
+uint32_t targetStableAt = 0, stableSampleTime = 0;
 
 void captureMotionFaultDiagnostic(uint16_t code, const char* message, const char* hint);
 void captureEncoderDiagnostic(bool valid);
+void captureMotionCompletion();
 Preferences settings;
 int16_t i2cTxResult = -1;
 uint8_t i2cLastRegister = 0, i2cExpectedBytes = 0, i2cReceivedBytes = 0, encoderStatusByte = 0;
@@ -159,6 +176,8 @@ void flapOff() {
 }
 
 void stopFlap() {
+  completionConfirmed = false;
+  targetStableSamples = 0;
   if (manualJog) jogStopped = millis();
   manualJog = false;
   if (calibratingMotor) calibrationText = "Kalibracja przerwana.";
@@ -175,65 +194,124 @@ void stopLift() {
   liftDirection = 0;
 }
 
-bool readBytes(uint8_t reg, uint8_t* data, uint8_t length) {
-  i2cLastRegister = reg;
-  i2cExpectedBytes = length;
-  i2cReceivedBytes = 0;
+// Hardware transactions are called ONLY by the control task, outside motionMutex.
+bool readEncoderBytes(EncoderReading& sample, uint8_t reg, uint8_t* data, uint8_t length) {
+  sample.reg = reg;
+  sample.expected = length;
+  sample.received = 0;
   Wire.beginTransmission(0x36);
   Wire.write(reg);
-  i2cTxResult = Wire.endTransmission(false);
-  if (i2cTxResult != 0) return false;
-  i2cReceivedBytes = Wire.requestFrom(uint8_t(0x36), length);
-  if (i2cReceivedBytes != length) return false;
+  sample.tx = Wire.endTransmission(false);
+  if (sample.tx != 0) return false;
+  sample.received = Wire.requestFrom(uint8_t(0x36), length);
+  if (sample.received != length) return false;
   for (uint8_t i = 0; i < length; ++i) data[i] = Wire.read();
   return true;
 }
 
-bool sampleEncoder() {
-  uint8_t status, bytes[2];
-  if (!readBytes(0x0B, &status, 1)) { encoderFault = 1; return false; }
-  encoderStatusByte = status;
-  // MD must be set; ML and MH must both be clear.
-  if (!(status & 0x20)) { encoderFault = 2; return false; }
-  if (status & 0x10) { encoderFault = 3; return false; }
-  if (status & 0x08) { encoderFault = 4; return false; }
-  if (!readBytes(0x0C, bytes, 2)) { encoderFault = 1; return false; }
-  encoderFault = 0;
-  rawAngle = ((uint16_t(bytes[0]) << 8) | bytes[1]) & 0x0FFF;
-  // Position is derived directly from the absolute reading on EVERY sample.
+EncoderReading acquireEncoderReading() {
+  EncoderReading sample{};
+  uint8_t status = 0, bytes[2]{};
+  if (!readEncoderBytes(sample, 0x0B, &status, 1)) return sample;
+  sample.statusValid = true;
+  sample.status = status;
+  if (!(status & 0x20)) { sample.reason = 2; return sample; }
+  if (status & 0x10) { sample.reason = 3; return sample; }
+  if (status & 0x08) { sample.reason = 4; return sample; }
+  if (!readEncoderBytes(sample, 0x0C, bytes, 2)) return sample;
+  sample.reason = 0;
+  sample.valid = true;
+  sample.raw = ((uint16_t(bytes[0]) << 8) | bytes[1]) & 0x0FFF;
+  return sample;
+}
+
+bool encoderFresh() {
+  return sensorOK && !encoderRecovering && uint32_t(millis() - previousEncoderTime) <= ENCODER_FRESH_MS;
+}
+
+// HTTP/Modbus/USB validation uses the cached snapshot; never performs I2C.
+bool readEncoder() { return encoderFresh(); }
+
+// Caller holds motionMutex. A bad sample stops PWM before any retries.
+void applyEncoderReading(const EncoderReading& sample, uint32_t now) {
+  i2cLastRegister = sample.reg;
+  i2cExpectedBytes = sample.expected;
+  i2cReceivedBytes = sample.received;
+  i2cTxResult = sample.tx;
+  if (sample.statusValid) encoderStatusByte = sample.status;
+  encoderFault = sample.reason;
+  sensorOK = sample.valid;
+  if (!sample.valid) {
+    completionConfirmed = false;
+    targetStableSamples = 0;
+    if (!encoderRecovering) { encoderRecovering = true; encoderRecoveryAt = now; }
+    ++encoderFailures;
+    if (moving && !manualJog) flapOff();
+    captureEncoderDiagnostic(false);
+    if (calibratingMotor || encoderFailures == ENCODER_FAILURE_LIMIT ||
+        (moving && !manualJog && now - encoderRecoveryAt >= ENCODER_RECOVERY_MS)) {
+      if (!manualJog) {
+        recordMotionFault(1, encoderFault, encoderFaultText(),
+          "Nie odzyskano swiezego odczytu po krotkich probach. Naped zatrzymany; wymagane nowe polecenie.");
+        stopFlap();
+      }
+      trackingReady = false;
+      if (scaleCaptureActive) {
+        scaleCaptureActive = false;
+        scaleMessage = "Pomiar zakresu przerwany: brak wiarygodnego enkodera. Zapisz 0 ponownie.";
+      }
+    }
+    return;
+  }
+  const bool recovered = encoderRecovering;
+  rawAngle = sample.raw;
   angle = wrap360(ENCODER_SIGN * (int(rawAngle) - int(zeroAngle)) * (360.0f / 4096.0f));
-  const uint32_t sampleTime = millis();
   if (!trackingReady) {
     position = angle;
     measuredSpeed = 0;
     trackingReady = true;
   } else {
     const float delta = angleDifference(angle, previousAngle);
-    position += delta; // Local continuous coordinate for the current motion profile.
-    const float dt = (sampleTime - previousEncoderTime) / 1000.0f;
-    if (dt > 0) {
-      const float blend = dt / (0.10f + dt);
-      measuredSpeed += blend * (delta / dt - measuredSpeed);
-    }
+    position += delta;
+    const float dt = (now - previousEncoderTime) / 1000.0f;
+    if (dt > 0) measuredSpeed += dt / (0.10f + dt) * (delta / dt - measuredSpeed);
   }
   if (calibrated) position = scalePositionDegrees(angle);
   previousAngle = angle;
-  previousEncoderTime = sampleTime;
-  return true;
+  previousEncoderTime = now;
+  encoderRecovering = false;
+  encoderFailures = 0;
+  if (recovered && moving && !manualJog) {
+    // Resume only the still-owned command after a fresh sample, never a latched failure.
+    progressTime = now;
+    lastProgressAngle = position;
+    if (correctionPulse) { correctionPulse = false; settling = true; phaseStarted = now; }
+  }
+  captureEncoderDiagnostic(true);
 }
 
-bool readEncoder() {
-  const bool ok = sampleEncoder();
-  sensorOK = ok;
-  captureEncoderDiagnostic(ok);
-  if (!ok) {
-    trackingReady = false;
-    if (scaleCaptureActive) {
-      scaleCaptureActive = false;
-      scaleMessage = "Przerwano pomiar zakresu: blad enkodera. Zapisz 0 ponownie.";
-    }
+bool flapAtTarget() {
+  return completionConfirmed && !moving && calibrated && encoderFresh() && !motionFault &&
+         flapOutputPwm == 0 && fabsf(goalPosition - position) <= TOLERANCE;
+}
+
+// Confirmation requires three distinct fresh samples at rest (at least 40 ms).
+bool confirmArrival(uint32_t now) {
+  if (!moving || manualJog || calibratingMotor || !encoderFresh() || flapOutputPwm ||
+      fabsf(goalPosition - position) > TOLERANCE) {
+    targetStableSamples = 0;
+    return false;
   }
-  return ok;
+  if (!targetStableSamples || stableSampleTime != previousEncoderTime) {
+    if (!targetStableSamples) targetStableAt = now;
+    stableSampleTime = previousEncoderTime;
+    ++targetStableSamples;
+  }
+  if (targetStableSamples < 3 || now - targetStableAt < 40) return false;
+  stopFlap();
+  completionConfirmed = true;
+  captureMotionCompletion();
+  return true;
 }
 
 bool saveScaleZero() {
@@ -299,11 +377,12 @@ void updateFlap(uint32_t now) {
     if (now - jogAt >= 500 || now - jogStarted >= 10000) stopFlap();
     return;
   }
-  if (!sensorOK) {
-    trackingReady = false;
-    failFlap(encoderFault, encoderFaultText(), "Sprawdz enkoder i magnes.");
-    return;
+  if (!encoderFresh()) {
+    flapOff();
+    targetStableSamples = 0;
+    return; // sample/recovery supervisor latches a persistent failure
   }
+  if (confirmArrival(now)) return;
   if (now - moveStarted >= MOVE_TIMEOUT_MS) {
     failFlap(7, "Przekroczono czas ruchu.", "Sprawdz naped i odczyt kata.");
     return;
@@ -353,7 +432,7 @@ void updateFlap(uint32_t now) {
   if (settling) {
     if (now - phaseStarted < 700) return;
     settling = false;
-    if (fabsf(error) <= TOLERANCE) { stopFlap(); return; }
+    if (fabsf(error) <= TOLERANCE) return; // wait for fresh-sample confirmation
     correcting = true;
   }
   if (correcting) {
@@ -422,8 +501,8 @@ void motionCommand(char* line) {
     printStatus();
   } else if (strcmp(line, "ZERO") == 0 || strcmp(line, "TEN") == 0) {
     if (moving) { Serial.println("Najpierw STOP."); return; }
-    sensorOK = readEncoder();
-    if (!sensorOK) { Serial.println(encoderFaultText()); return; }
+    const bool haveEncoder = readEncoder();
+    if (!haveEncoder) { Serial.println(encoderFaultText()); return; }
     const bool ok = strcmp(line, "ZERO") == 0 ? saveScaleZero() : saveScaleTen();
     Serial.println(ok ? scaleMessage : (motionFault == 3 ? motionFaultText : scaleMessage));
   } else if (gotoCommand || numericCommand) {
@@ -434,13 +513,15 @@ void motionCommand(char* line) {
     char* end;
     const char* number = gotoCommand ? line + 5 : line;
     const float value = strtof(number, &end);
-    sensorOK = readEncoder();
+    const bool haveEncoder = readEncoder();
     if (end == number || *end != '\0' || !isfinite(value) ||
-        value < 0 || value > 10 || fabsf(value * 10 - roundf(value * 10)) > 0.001f || !calibrated || !sensorOK) {
+        value < 0 || value > 10 || fabsf(value * 10 - roundf(value * 10)) > 0.001f || !calibrated || !haveEncoder) {
       Serial.println("Pozycja odrzucona: skala 0-10 co 0,1; wymagane zapisane 0 i 10 oraz enkoder.");
       return;
     }
     clearMotionFault();
+    completionConfirmed = false;
+    targetStableSamples = 0;
     scaleTarget = roundf(value * 10) / 10;
     target = wrap360(scaleSpan * scaleTarget / 10);
     startPosition = position;

@@ -1,5 +1,5 @@
 # WT32-ETH01 — klapka 0–10, L298N, AS5600, rynna
-Firmware v4.3 Ethernet-only. Ethernet 192.168.1.13/24, brama 192.168.1.1.
+Firmware v4.4 Ethernet-only. Ethernet 192.168.1.13/24, brama 192.168.1.1.
 Wi-Fi wylaczone w tej wersji. Modbus TCP port 502, Unit 1. WWW i OTA port 80.
 
 ## Podlaczenie — bez zmian
@@ -82,7 +82,7 @@ Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS), min_spiffs.
 Szkic > Eksportuj skompilowany program, a nastepnie otworz
 http://192.168.1.13/update i wgraj WT32_L298N_AS5600.ino.bin.
 Nie wgrywaj merged.bin, bootloader.bin ani partitions.bin przez OTA.
-Po restarcie http://192.168.1.13/ i Ctrl+F5; naglowek ma v4.3 Ethernet.
+Po restarcie http://192.168.1.13/ i Ctrl+F5; naglowek ma v4.4 Ethernet.
 ArduinoOTA rowniez dostepne, host suszarnia-klapka, to samo haslo.
 Pierwsze wgranie i zmiana partycji przez USB-UART.
 OTA zatrzymuje oba napedy; po restarcie nie wznawia ruchu.
@@ -105,7 +105,7 @@ a nie stopnie. Rejestry rynny pozostaja bez zmian.
 | 6 | RW | Cel klapki 0..100: 25 oznacza 2,5 |
 | 7 | W | 0 STOP klapki, 1 jedz do rejestru 6, 2 zapisz 0, 3 zapisz stare tuning, 4 zapisz 10 |
 | 8 | R | Pozycja skali x10, ograniczona do 0..100; 65535 gdy brak kalibracji/odczytu |
-| 9 | R | Flagi: PWM gotowe 1, enkoder OK 2, oba konce zapisane 4, ruch 8, cel osiagniety 16, blad 32, OTA 64 |
+| 9 | R | Flagi: PWM gotowe 1, enkoder OK 2, oba konce zapisane 4, ruch 8, cel osiagniety 16, blad 32, OTA 64, chwilowe odzyskiwanie enkodera 128 |
 | 10 | RW | Stare SPEED x10, 10..120, bez wplywu na klapke przy pelnej mocy |
 | 11 | RW | Stare ACCEL x10, 10..1200, bez wplywu na klapke przy pelnej mocy |
 | 12 | R | Blad: 0 brak, 1 ruch/czujnik, 2 komunikacja, 3 zapis NVS |
@@ -275,3 +275,33 @@ Wgraj caly folder z nowym error_log.h, zachowaj secrets.h. Po OTA Ctrl+F5:
 v4.3 Ethernet. Potwierdz na fizycznej plytce, ze wpisy pozostaja po restarcie.
 
 Limit 16 szczegolowych rekordow dobrano do standardowej partycji NVS 20 KB w min_spiffs, wspolnej z ustawieniami. Nie zmieniaj partycji ani nie kasuj NVS. Polecenia GO i STOP sa osobnymi wpisami, nie sa grupowane z innymi poleceniami.
+
+
+## v4.4 — potwierdzony dojazd i odzyskiwanie enkodera
+
+- AT_TARGET (bit 16 rejestru 9) jest ustawiany dopiero po trzech różnych,
+  świeżych próbkach przy PWM=0, w tolerancji, przez minimum 40 ms.
+  Samo zaokrąglenie odczytu do zadanej wartości nie oznacza zakończenia ruchu.
+  Klient utrzymuje sesję i heartbeat do tego potwierdzenia. Po potwierdzeniu
+  zamknięcie sesji nie wywołuje błędu 11; rozłączenie podczas ruchu nadal zatrzymuje napęd.
+- Pierwszy nieprawidłowy odczyt natychmiast wyłącza PWM pozycjonowania.
+  Do dwóch kolejnych prób można odzyskać pomiar i kontynuować własne polecenie.
+  Trzy kolejne błędy lub 200 ms nieskutecznego odzyskiwania podczas ruchu
+  zatrzaskują STOP; powrót pomiaru sam nie uruchamia zatrzymanego napędu.
+  Świeżość poprawnej próbki jest dodatkowo ograniczona do 100 ms.
+- Odczyt AS5600: 50 Hz, 100 kHz, timeout Wire 20 ms. Transakcje wykonuje
+  tylko zadanie sterowania, poza mutexem ruchu. HTTP, Modbus i USB korzystają
+  z kopii pomiaru, nie odczytują magistrali. Watchdog pozostaje aktywny.
+- Przy trwałym błędzie I2C na postoju: najwyżej co 5 s ponowna inicjalizacja
+  i do 9 impulsów SCL, gdy SDA utknęło nisko. SCL nie jest wymuszany w stan wysoki.
+  To próba odzyskania magistrali, bez gwarancji usunięcia przyczyny elektrycznej.
+- Bit 128 oznacza krótkie odzyskiwanie, bez aktywnego błędu 32. Odbiornik
+  rozumie ten stan od wersji 440, wstrzymuje zgodę startu i dalej odpytuje
+  status. Nie wolno traktować 65535 jako pozycji podczas odzyskiwania.
+- Dziennik: 202 = próba ponownej inicjalizacji magistrali, 201 = odzyskany
+  poprawny odczyt, 220 = potwierdzony dojazd. Przy trwałym błędzie zachowane
+  są wynik I2C i ostatnia wiarygodna pozycja.
+
+Kalibracja i hasła pozostają w NVS. Ręczne ustawianie bez enkodera pozostaje
+osobnym trybem z dotychczasowym limitem czasu. Nowa logika nie naprawi
+spadków zasilania ani zakłóceń na przewodach.
