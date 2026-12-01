@@ -580,8 +580,8 @@ void handleRequest(unsigned index, size_t total) {
 void serviceModbus() {
   if (!serverStarted) return;
   for (unsigned i = 0; i < CLIENT_COUNT; ++i) {
-    if (sessions[i].client && !sessions[i].client.connected()) closeSessionWithReason(i, 111);
-    else if (sessions[i].client && millis() - sessions[i].lastActivity >= 30000)
+    if (sessions[i].peer[0] && !sessions[i].client.connected()) closeSessionWithReason(i, 111);
+    else if (sessions[i].peer[0] && millis() - sessions[i].lastActivity >= 30000)
       closeSessionWithReason(i, 112);
   }
   NetworkClient incoming = modbusServer.accept();
