@@ -21,7 +21,11 @@ constexpr float TOLERANCE = 0.1f;
 constexpr uint32_t MOVE_TIMEOUT_MS = 60000;
 constexpr uint32_t STALL_TIMEOUT_MS = 1500;
 
+void captureMotionFaultDiagnostic(uint16_t code, const char* message, const char* hint);
+void captureEncoderDiagnostic(bool valid);
 Preferences settings;
+int16_t i2cTxResult = -1;
+uint8_t i2cLastRegister = 0, i2cExpectedBytes = 0, i2cReceivedBytes = 0, encoderStatusByte = 0;
 uint16_t motionFault = 0, motionFaultReason = 0, encoderFault = 0;
 const char* motionFaultText = "";
 const char* motionFaultHint = "";
@@ -145,6 +149,7 @@ void recordMotionFault(uint16_t category, uint16_t reason, const char* message, 
   faultAngle = position;
   faultTarget = goalPosition;
   faultOutputPwm = flapOutputPwm;
+  captureMotionFaultDiagnostic(reason, message, hint);
 }
 
 void flapOff() {
@@ -171,10 +176,15 @@ void stopLift() {
 }
 
 bool readBytes(uint8_t reg, uint8_t* data, uint8_t length) {
+  i2cLastRegister = reg;
+  i2cExpectedBytes = length;
+  i2cReceivedBytes = 0;
   Wire.beginTransmission(0x36);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(uint8_t(0x36), length) != length) return false;
+  i2cTxResult = Wire.endTransmission(false);
+  if (i2cTxResult != 0) return false;
+  i2cReceivedBytes = Wire.requestFrom(uint8_t(0x36), length);
+  if (i2cReceivedBytes != length) return false;
   for (uint8_t i = 0; i < length; ++i) data[i] = Wire.read();
   return true;
 }
@@ -182,6 +192,7 @@ bool readBytes(uint8_t reg, uint8_t* data, uint8_t length) {
 bool sampleEncoder() {
   uint8_t status, bytes[2];
   if (!readBytes(0x0B, &status, 1)) { encoderFault = 1; return false; }
+  encoderStatusByte = status;
   // MD must be set; ML and MH must both be clear.
   if (!(status & 0x20)) { encoderFault = 2; return false; }
   if (status & 0x10) { encoderFault = 3; return false; }
@@ -213,6 +224,8 @@ bool sampleEncoder() {
 
 bool readEncoder() {
   const bool ok = sampleEncoder();
+  sensorOK = ok;
+  captureEncoderDiagnostic(ok);
   if (!ok) {
     trackingReady = false;
     if (scaleCaptureActive) {
@@ -463,4 +476,5 @@ void motionCommand(char* line) {
     Serial.println("Komendy: STATUS, ZERO (punkt 0), TEN (punkt 10), pozycja 0..10 co 0,1, STOP");
   }
 }
+
 
