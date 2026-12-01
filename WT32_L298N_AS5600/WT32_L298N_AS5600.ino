@@ -15,6 +15,8 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include "motion.h"
+#include "error_log.h"
+#include <esp_attr.h>
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -33,7 +35,7 @@
 #define DRYER_WIFI_NETWORKS "[]"
 #endif
 
-constexpr uint16_t FIRMWARE_VERSION = 420;
+constexpr uint16_t FIRMWARE_VERSION = 430;
 constexpr unsigned CLIENT_COUNT = 3;
 constexpr int NO_OWNER = -1, WEB_OWNER = 100, USB_OWNER = 101;
 constexpr uint32_t LEASE_MS = 1500;
@@ -53,6 +55,8 @@ struct ModbusSession {
   size_t used = 0;
   uint32_t frameAt = 0, lastActivity = 0;
   bool ethernet = false;
+  char peer[20] = "";
+  uint32_t rxBytes = 0, frames = 0;
 };
 ModbusSession sessions[CLIENT_COUNT];
 WebServer web(80);
@@ -101,6 +105,170 @@ void setupWatchdog() {
 void lockMotion() { xSemaphoreTake(motionMutex, portMAX_DELAY); }
 void unlockMotion() { xSemaphoreGive(motionMutex); }
 
+ErrorJournal errorJournal;
+bool journalInitialized = false;
+uint16_t loggedEncoderReason = 0;
+uint32_t lastJournalWriteAt = 0;
+int diagnosticSession = -1;
+char webPeer[20] = "";
+RTC_NOINIT_ATTR uint32_t rtcLogMagic;
+RTC_NOINIT_ATTR uint32_t rtcNetworkStage;
+RTC_NOINIT_ATTR uint32_t rtcControlStage;
+constexpr uint32_t TRACE_MAGIC = 0x464C5431;
+
+const char* networkStageName(uint32_t stage) {
+  switch (stage) {
+    case 1: return "petla glowna";
+    case 2: return "oczekiwanie na mutex silnikow";
+    case 3: return "odtwarzanie serwerow";
+    case 4: return "obsluga Modbus TCP";
+    case 5: return "obsluga HTTP";
+    case 6: return "USB Serial";
+    case 7: return "Arduino OTA";
+    case 8: return "zapis dziennika NVS";
+    case 9: return "koniec obiegu / odpoczynek";
+    default: return "inicjalizacja / brak sladu";
+  }
+}
+
+const char* controlStageName(uint32_t stage) {
+  switch (stage) {
+    case 1: return "oczekiwanie na mutex";
+    case 2: return "odczyt enkodera I2C";
+    case 3: return "sterowanie napedami";
+    case 4: return "koniec obiegu";
+    default: return "inicjalizacja / brak sladu";
+  }
+}
+
+// Caller already holds motionMutex (or setup has not started the control task).
+void journalEvent(uint8_t severity, uint16_t code, const char* message, const char* hint, int sessionIndex) {
+  if (!journalInitialized) return;
+  ErrorEvent event{};
+  event.bootId = bootId;
+  event.bootNumber = errorJournal.bootNumber;
+  event.uptimeMs = uint64_t(esp_timer_get_time() / 1000);
+  event.code = code;
+  event.severity = severity;
+  event.owner = flapOwner;
+  event.scale = scaleReading();
+  event.target = scaleTarget;
+  event.raw = rawAngle;
+  event.encoderAgeMs = previousEncoderTime ? millis() - previousEncoderTime : UINT32_MAX;
+  event.pwm = flapOutputPwm;
+  event.flags = (ethOnline ? 1 : 0) | (wifiOnline ? 2 : 0) | (sensorOK ? 4 : 0) |
+                (calibrated ? 8 : 0) | (moving ? 16 : 0) | (manualJog ? 32 : 0) |
+                (calibratingMotor ? 64 : 0) | (maintenance ? 128 : 0) |
+                (flapOutputPwm ? 256 : 0);
+  event.heartbeatAgeMs = flapOwner == NO_OWNER ? UINT32_MAX : millis() - flapAt;
+  event.rxAgeMs = UINT32_MAX;
+  event.i2cRegister = i2cLastRegister;
+  event.i2cTx = i2cTxResult;
+  event.i2cExpected = i2cExpectedBytes;
+  event.i2cReceived = i2cReceivedBytes;
+  event.encoderStatus = encoderStatusByte;
+  event.encoderError = encoderFault;
+  event.networkStage = uint8_t(rtcNetworkStage);
+  event.controlStage = uint8_t(rtcControlStage);
+  event.freeHeap = ESP.getFreeHeap();
+  if (sessionIndex >= 0 && sessionIndex < int(CLIENT_COUNT)) {
+    const auto& session = sessions[sessionIndex];
+    snprintf(event.peer, sizeof(event.peer), "%s", session.peer);
+    event.rxAgeMs = millis() - session.lastActivity;
+    event.rxBytes = session.rxBytes;
+    event.frames = session.frames;
+    event.buffered = session.used;
+    if (session.used >= 8) { event.unit = session.buffer[6]; event.function = session.buffer[7]; }
+    if (session.used >= 10) event.address = uint16_t(session.buffer[8]) << 8 | session.buffer[9];
+    if (session.used >= 12) event.count = uint16_t(session.buffer[10]) << 8 | session.buffer[11];
+  } else if (flapOwner == WEB_OWNER) {
+    snprintf(event.peer, sizeof(event.peer), "%s", webPeer);
+  } else if (flapOwner == USB_OWNER) {
+    snprintf(event.peer, sizeof(event.peer), "USB");
+  }
+  snprintf(event.message, sizeof(event.message), "%s", message);
+  snprintf(event.hint, sizeof(event.hint), "%s", hint);
+  errorJournal.append(event);
+}
+
+void captureMotionFaultDiagnostic(uint16_t code, const char* message, const char* hint) {
+  const int session = diagnosticSession >= 0 ? diagnosticSession : flapOwner;
+  journalEvent(2, code, message, hint, session);
+}
+
+void captureEncoderDiagnostic(bool valid) {
+  if (!journalInitialized) return;
+  const uint16_t reason = valid ? 0 : encoderFault;
+  if (reason == loggedEncoderReason) return;
+  loggedEncoderReason = reason;
+  journalEvent(valid ? 0 : 2, valid ? 201 : reason,
+    valid ? "Enkoder ponownie odpowiada prawidlowo." : encoderFaultText(),
+    valid ? "Odzyskano odczyt. Ruch wymaga nowego polecenia." :
+      "Szczegoly: rejestr I2C, kod endTransmission i oczekiwana/odebrana liczba bajtow. Przyczyna elektryczna wymaga pomiaru.",
+    -1);
+}
+
+void serviceErrorJournal() {
+  if (!journalInitialized || millis() - lastJournalWriteAt < 500) return;
+  ErrorEvent pending{};
+  lockMotion();
+  const bool ready = !moving && !liftCommand && (!maintenance || rebootPending) &&
+      errorJournal.nextPending(pending, uint64_t(esp_timer_get_time() / 1000));
+  unlockMotion();
+  if (!ready) return;
+  lastJournalWriteAt = millis();
+  feedMainWatchdog();
+  const bool written = errorJournal.write(pending); // No motor mutex during flash commit.
+  lockMotion();
+  errorJournal.acknowledge(pending, written);
+  unlockMotion();
+  feedMainWatchdog();
+}
+
+void encodeErrorEvent(JsonObject object, const ErrorEvent& event) {
+  object["sequence"] = event.sequence;
+  object["bootId"] = event.bootId;
+  object["bootNumber"] = event.bootNumber;
+  object["uptimeMs"] = event.uptimeMs;
+  object["lastUptimeMs"] = event.lastUptimeMs;
+  object["repeats"] = event.repeats;
+  object["severity"] = event.severity;
+  object["code"] = event.code;
+  object["message"] = String(event.message);
+  object["hint"] = String(event.hint);
+  object["peer"] = String(event.peer);
+  object["owner"] = event.owner;
+  object["scaleValid"] = bool(event.flags & 8) && bool(event.flags & 4);
+  object["scale"] = event.scale;
+  object["target"] = event.target;
+  object["raw"] = event.raw;
+  object["pwm"] = event.pwm;
+  object["moving"] = bool(event.flags & 16);
+  object["ethOnline"] = bool(event.flags & 1);
+  object["sensorOK"] = bool(event.flags & 4);
+  object["flags"] = event.flags;
+  object["heartbeatAgeMs"] = event.heartbeatAgeMs;
+  object["rxAgeMs"] = event.rxAgeMs;
+  object["encoderAgeMs"] = event.encoderAgeMs;
+  object["rxBytes"] = event.rxBytes;
+  object["frames"] = event.frames;
+  object["bufferedBytes"] = event.buffered;
+  object["unit"] = event.unit;
+  object["function"] = event.function;
+  object["address"] = event.address;
+  object["countOrValue"] = event.count;
+  object["i2cRegister"] = event.i2cRegister;
+  object["i2cTx"] = event.i2cTx;
+  object["i2cExpected"] = event.i2cExpected;
+  object["i2cReceived"] = event.i2cReceived;
+  object["encoderStatus"] = event.encoderStatus;
+  object["encoderError"] = event.encoderError;
+  object["networkStage"] = networkStageName(event.networkStage);
+  object["controlStage"] = controlStageName(event.controlStage);
+  object["freeHeap"] = event.freeHeap;
+}
+
+
 void haltLift(bool disarm) {
   if (liftDirection) {
     previousLift = liftDirection;
@@ -127,9 +295,12 @@ bool ownerOnline(bool ethernet) { return ethernet ? ethOnline : wifiOnline; }
 void controlTask(void*) {
   controlWatchdog = watchdogReady && esp_task_wdt_add(nullptr) == ESP_OK;
   for (;;) {
+    rtcControlStage = 1;
     lockMotion();
     const uint32_t now = millis();
+    rtcControlStage = 2;
     sensorOK = readEncoder();
+    rtcControlStage = 3;
     if (maintenance || !driverReady) {
       haltAll();
     } else {
@@ -169,24 +340,49 @@ void controlTask(void*) {
       }
     }
     lastControlAt = millis();
+    rtcControlStage = 4;
     unlockMotion();
     if (controlWatchdog) esp_task_wdt_reset();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
 
-void closeSession(unsigned index) {
-  sessions[index].client.stop();
-  sessions[index].used = 0;
-  lockMotion();
-  if (liftOwner == int(index)) haltLift(true);
-  if (flapOwner == int(index)) {
-    recordMotionFault(2, 11, "Klient Modbus zamknal polaczenie sterujace klapka.", "Sprawdz klienta Modbus. Sesja z poleceniem jazdy musi pozostac otwarta do zakonczenia ruchu.");
-    stopFlap();
-    flapOwner = NO_OWNER;
+const char* sessionCloseText(uint16_t cause) {
+  switch (cause) {
+    case 112: return "WT32 zamknal bezczynna sesje Modbus: 30 s bez danych.";
+    case 113: return "Nie wyslano calej odpowiedzi Modbus TCP.";
+    case 114: return "Odrzucono naglowek MBAP: zly Protocol ID lub dlugosc.";
+    case 115: return "Przekroczono pojemnosc bufora ramki Modbus.";
+    case 116: return "Nie odebrano calej ramki Modbus w ciagu 500 ms.";
+    case 117: return "Sesja Modbus zamknieta przez WT32 na czas OTA.";
+    case 118: return "Sesja Modbus zamknieta przez WT32 po zmianie stanu sieci.";
+    default: return "Stos TCP zglosil rozlaczenie klienta Modbus.";
   }
-  unlockMotion();
 }
+
+void closeSessionWithReason(unsigned index, uint16_t cause) {
+  lockMotion();
+  if (sessions[index].peer[0]) {
+    const bool controlled = flapOwner == int(index) || liftOwner == int(index);
+    journalEvent(controlled ? 2 : 0, cause, sessionCloseText(cause),
+      "Dane klienta i ostatniej ramki sa w szczegolach. Samo TCP nie rozstrzyga, czy klient sie zresetowal, zamknal aplikacje czy przerwano kabel.",
+      index);
+    if (liftOwner == int(index)) haltLift(true);
+    if (flapOwner == int(index)) {
+      diagnosticSession = int(index);
+      recordMotionFault(2, 11, sessionCloseText(cause), "Sesja sterujaca zamknieta. Ruch zatrzymany; wymagane nowe polecenie.");
+      diagnosticSession = -1;
+      stopFlap();
+      flapOwner = NO_OWNER;
+    }
+  }
+  sessions[index].used = 0;
+  sessions[index].peer[0] = 0;
+  unlockMotion();
+  sessions[index].client.stop();
+}
+
+void closeSession(unsigned index) { closeSessionWithReason(index, 111); }
 
 uint16_t get16(const uint8_t* data) { return uint16_t(data[0]) << 8 | data[1]; }
 void put16(uint8_t* data, uint16_t value) { data[0] = value >> 8; data[1] = value; }
@@ -212,13 +408,23 @@ uint16_t registerValue(uint16_t reg) {
     case 13: return heartbeatSequence;
     case 14: return 0;
     case 15: return rawAngle;
+    case 16: return motionFaultReason;
+    case 17: return uint16_t(errorJournal.newest & 0xFFFF);
+    case 18: return (errorJournal.storageReady && errorJournal.writeOK ? 1 : 0) |
+                    (errorJournal.pending() ? 2 : 0) | (errorJournal.corruptRecords ? 4 : 0);
+    case 19: {
+      ErrorEvent event{};
+      return errorJournal.copy(errorJournal.newest, event) ? event.code : 0;
+    }
   }
   return 0;
 }
 
 bool saveTuning() {
   const float tuning[2] = {maxSpeed, acceleration};
-  return settings.putBytes("tuning", tuning, sizeof(tuning)) == sizeof(tuning);
+  const bool saved = settings.putBytes("tuning", tuning, sizeof(tuning)) == sizeof(tuning);
+  if (!saved) recordMotionFault(3, 12, "Nie zapisano parametrow napedu w NVS.", "Poprzednie zapisane parametry pozostaja bez zmian.");
+  return saved;
 }
 
 bool startFlap(float destination, int owner, bool ethernet) {
@@ -305,25 +511,39 @@ void sendReply(unsigned index, const uint8_t* payload, size_t length) {
   memcpy(reply, sessions[index].buffer, 7);
   put16(reply + 4, length + 1);
   memcpy(reply + 7, payload, length);
-  if (sessions[index].client.write(reply, length + 7) != length + 7) closeSession(index);
+  if (sessions[index].client.write(reply, length + 7) != length + 7) closeSessionWithReason(index, 113);
 }
 
 void replyError(unsigned index, uint8_t function, uint8_t error) {
+  char message[176];
+  snprintf(message, sizeof(message), "WT32 odrzucil zadanie Modbus: funkcja %u, wyjatek %u.", function, error);
+  lockMotion();
+  journalEvent(1, 120 + error, message,
+    error == 6 ? "Sterownik zajety lub brakuje warunkow ruchu (enkoder/kalibracja/postoj). Sprawdz migawke i zadanie klienta." :
+    error == 3 ? "Nieprawidlowa wartosc lub format zadania; sprawdz zakres skali 0-10 i mape rejestrow." :
+    error == 2 ? "Klient uzyl nieobslugiwanego adresu rejestru." : "Sprawdz wyjatek Modbus i dokumentacje rejestrow.",
+    index);
+  unlockMotion();
   const uint8_t payload[] = {uint8_t(function | 0x80), error};
   sendReply(index, payload, sizeof(payload));
 }
 
 void handleRequest(unsigned index, size_t total) {
   const uint8_t* frame = sessions[index].buffer;
-  if (frame[6] != 1) return;
+  if (frame[6] != 1) {
+    lockMotion();
+    journalEvent(1, 130, "Pominieto ramke Modbus z Unit ID innym niz 1.", "Ustaw Unit ID 1 w kliencie.", index);
+    unlockMotion();
+    return;
+  }
   const uint8_t function = frame[7];
   const size_t length = total - 7;
   if (function == 3 || function == 4) {
     if (length != 5) { replyError(index, function, 3); return; }
     const uint16_t address = get16(frame + 8), count = get16(frame + 10);
     if (!count || count > 125) { replyError(index, function, 3); return; }
-    if (uint32_t(address) + count > 16) { replyError(index, function, 2); return; }
-    uint8_t payload[34] = {function, uint8_t(count * 2)};
+    if (uint32_t(address) + count > 20) { replyError(index, function, 2); return; }
+    uint8_t payload[42] = {function, uint8_t(count * 2)};
     lockMotion();
     for (unsigned i = 0; i < count; ++i) put16(payload + 2 + i * 2, registerValue(address + i));
     unlockMotion();
@@ -335,15 +555,20 @@ void handleRequest(unsigned index, size_t total) {
     replyError(index, function, 3); return;
   }
   const uint16_t address = get16(frame + 8), count = function == 6 ? 1 : get16(frame + 10);
-  if (!count || count > 16 || (function == 16 &&
+  if (!count || count > 20 || (function == 16 &&
       (frame[12] != count * 2 || length != size_t(6 + count * 2)))) {
     replyError(index, function, 3); return;
   }
-  if (uint32_t(address) + count > 16) { replyError(index, function, 2); return; }
-  uint16_t values[16];
+  if (uint32_t(address) + count > 20) { replyError(index, function, 2); return; }
+  uint16_t values[20];
   for (unsigned i = 0; i < count; ++i) values[i] = get16(frame + (function == 6 ? 10 : 13 + i * 2));
   lockMotion();
+  diagnosticSession = int(index);
   const uint8_t error = applyRegisters(index, address, count, values);
+  diagnosticSession = -1;
+  if (!error && address <= 7 && uint32_t(address) + count > 7 && values[7-address] == 1)
+    journalEvent(0, 210, "Przyjeto polecenie pozycji klapki przez Modbus.",
+                 "WT32 odebral zadanie; cel i klient sa w szczegolach.", index);
   unlockMotion();
   if (error) { replyError(index, function, error); return; }
   uint8_t payload[5] = {function};
@@ -355,8 +580,9 @@ void handleRequest(unsigned index, size_t total) {
 void serviceModbus() {
   if (!serverStarted) return;
   for (unsigned i = 0; i < CLIENT_COUNT; ++i) {
-    if (sessions[i].client && (!sessions[i].client.connected() ||
-        millis() - sessions[i].lastActivity >= 30000)) closeSession(i);
+    if (sessions[i].client && !sessions[i].client.connected()) closeSessionWithReason(i, 111);
+    else if (sessions[i].client && millis() - sessions[i].lastActivity >= 30000)
+      closeSessionWithReason(i, 112);
   }
   NetworkClient incoming = modbusServer.accept();
   if (incoming) {
@@ -365,10 +591,14 @@ void serviceModbus() {
       if (!sessions[i].client || !sessions[i].client.connected()) {
         closeSession(i);
         sessions[i].client = incoming;
+        lockMotion();
+        snprintf(sessions[i].peer, sizeof(sessions[i].peer), "%s", incoming.remoteIP().toString().c_str());
+        sessions[i].rxBytes = sessions[i].frames = 0;
         sessions[i].client.setNoDelay(true);
         sessions[i].client.setConnectionTimeout(250);
         sessions[i].lastActivity = millis();
         sessions[i].ethernet = incoming.localIP() == ethernetIP;
+        unlockMotion();
         accepted = true;
         break;
       }
@@ -381,32 +611,50 @@ void serviceModbus() {
       if (session.used == 0) session.frameAt = millis();
       const int byte = session.client.read();
       if (byte < 0) break;
+      lockMotion();
       session.lastActivity = millis();
+      ++session.rxBytes;
       session.buffer[session.used++] = byte;
+      unlockMotion();
       if (session.used >= 6) {
         const uint16_t length = get16(session.buffer + 4);
-        if (get16(session.buffer + 2) != 0 || length < 2 || length > 254) { closeSession(i); break; }
+        if (get16(session.buffer + 2) != 0 || length < 2 || length > 254) { closeSessionWithReason(i, 114); break; }
         if (session.used == size_t(length + 6)) {
+          lockMotion();
+          ++session.frames;
+          unlockMotion();
           handleRequest(i, session.used);
+          lockMotion();
           session.used = 0;
+          unlockMotion();
         }
       }
-      if (session.used >= sizeof(session.buffer)) { closeSession(i); break; }
+      if (session.used >= sizeof(session.buffer)) { closeSessionWithReason(i, 115); break; }
     }
-    if (session.used && millis() - session.frameAt > 500) closeSession(i);
+    if (session.used && millis() - session.frameAt > 500) closeSessionWithReason(i, 116);
   }
 }
 
 void serviceNetworkLifecycle(bool ethernet, bool wireless) {
   const bool changed = ethernet != previousEthernet || (!ethernet && wireless != previousWireless);
-  if (previousEthernet && !ethernet) ++ethernetDrops;
+  if (previousEthernet && !ethernet) {
+    ++ethernetDrops;
+    lockMotion();
+    journalEvent(2, 100, ETH.linkUp() ? "Ethernet utracil adres IP przy aktywnym linku PHY." : "Ethernet: PHY zglosil brak linku.",
+      "To obserwacja interfejsu. Sprawdz kabel, port switcha, zasilanie i zegar PHY; przyczyny nie mozna ustalic z samego linku.", -1);
+    unlockMotion();
+  } else if (!previousEthernet && ethernet) {
+    lockMotion();
+    journalEvent(0, 101, "Ethernet odzyskal link i adres IP.", "Serwery zostana uruchomione ponownie; napedy nie wznawiaja ruchu.", -1);
+    unlockMotion();
+  }
   if (previousWireless && !wireless) ++wifiDrops;
   const bool anyOnline = ethernet || wireless;
   if (serverStarted && (changed || !anyOnline)) {
     lockMotion();
     haltAll();
     unlockMotion();
-    for (unsigned i = 0; i < CLIENT_COUNT; ++i) closeSession(i);
+    for (unsigned i = 0; i < CLIENT_COUNT; ++i) closeSessionWithReason(i, 118);
     web.client().stop();
     web.stop();
     modbusServer.end();
@@ -453,7 +701,7 @@ void beginMaintenance() {
   maintenance = true;
   haltAll();
   unlockMotion();
-  for (unsigned i = 0; i < CLIENT_COUNT; ++i) closeSession(i);
+  for (unsigned i = 0; i < CLIENT_COUNT; ++i) closeSessionWithReason(i, 117);
   otaLastByte = millis();
 }
 
@@ -461,13 +709,17 @@ void endFailedMaintenance() {
   lockMotion();
   haltAll();
   maintenance = false;
+  char description[176];
+  snprintf(description, sizeof(description), "OTA przerwana lub nieudana. Update error=%u, przerwa od ostatniego pakietu=%lu ms.",
+    unsigned(Update.getError()), (unsigned long)(millis() - otaLastByte));
+  journalEvent(2, 170, description, "Stary program pozostaje, jesli nowa partycja nie zostala zatwierdzona. Sprawdz siec, plik aplikacji i komunikat Update.", -1);
   unlockMotion();
 }
 
 const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Klapka suszarni</title>
 <style>body{font:17px system-ui;margin:24px auto;padding:0 16px;max-width:600px;background:#f5f6f4;color:#183426}section{background:white;padding:20px;border-radius:12px;margin:16px 0}label{display:block;margin:14px 0}input,button{font:inherit;padding:10px;box-sizing:border-box;max-width:100%}input{width:150px}button{cursor:pointer;margin:4px;background:#1c6042;color:white;border:0;border-radius:6px}#stop{background:#ad302a}#state{white-space:pre-line}#message{min-height:28px}#faultBox{background:#fff0ed;border:2px solid #ad302a;color:#76241d;padding:16px;border-radius:8px;margin-top:16px}#faultBox p{margin:8px 0}#faultDetails{font-size:14px}a{color:#1c6042}</style>
-<h1>Klapka suszarni <small>v4.2 Ethernet</small></h1><section><div id="state">Laczenie...</div>
+<h1>Klapka suszarni <small>v4.3 Ethernet</small></h1><section><div id="state">Laczenie...</div>
 <div id="faultBox" role="alert" hidden><strong id="faultText"></strong><p id="faultHint"></p><p id="faultDetails"></p></div></section>
 <section><label>Pozycja zadana [0–10] <input id="angle" type="number" min="0" max="10" step="0.1" value="5"></label>
 <button onclick="act('move')">Ustaw pozycje</button><button id="stop" onclick="act('stop')">STOP obu napedow</button>
@@ -494,6 +746,14 @@ const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta 
 <button class="jog" data-direction="1" style="touch-action:none">Przytrzymaj: PRAWO</button>
 <p id="message" role="status"></p></section>
 <section><details><summary>Diagnostyka polaczenia</summary><p id="networkDiag" style="white-space:pre-line"></p></details></section><p><a href="/update">Aktualizacja programu OTA</a></p>
+<section>
+<details id="historyPanel"><summary>Historia bledow i zdarzen (pamiec sterownika)</summary>
+<p>Ostatnie 32 wpisy. Numer uruchomienia i czas od startu; bez daty kalendarzowej. Powtarzajace sie zdarzenia sa grupowane. Migawka opisuje pierwsze wystapienie.</p>
+<button onclick="loadErrorHistory(false)">Odswiez historie</button>
+<button id="olderLogs" onclick="loadErrorHistory(true)" disabled>Starsze wpisy</button>
+<p><a href="/api/logs?download=1">Pobierz pelny dziennik JSON</a></p>
+<p id="logStorage" role="status"></p><div id="errorHistory"></div>
+</details></section>
 <script>
 const token = '__TOKEN__';
 let alive = false;
@@ -643,6 +903,79 @@ for (const button of document.querySelectorAll('.jog')) {
 window.addEventListener('blur', endJog);
 document.addEventListener('visibilitychange', () => { if (document.hidden) endJog(); });
 document.querySelector('#stop').addEventListener('pointerdown', endJog);
+let logsBusy = false, logBefore = 0, lastHistoryRefresh = 0;
+function eventTime(ms) {
+  const total = Math.floor(ms / 1000);
+  return Math.floor(total / 3600) + ' h ' + Math.floor(total % 3600 / 60) + ' min ' +
+    (total % 60) + ' s ' + String(ms % 1000).padStart(3, '0') + ' ms';
+}
+function i2cResult(code) {
+  return ({'-1':'jeszcze nie wykonywano',0:'OK',1:'blad bufora',2:'NACK adresu',
+    3:'NACK danych',4:'inny blad magistrali',5:'timeout'})[code] || 'kod ' + code;
+}
+async function loadErrorHistory(older) {
+  if (logsBusy) return;
+  logsBusy = true;
+  try {
+    const data = JSON.parse(await requestText('/api/logs' + (older && logBefore ? '?before=' + logBefore : '')));
+    const container = document.querySelector('#errorHistory');
+    if (!older) container.replaceChildren();
+    for (const event of data.events) {
+      const card = document.createElement('details');
+      const heading = document.createElement('summary');
+      heading.textContent = '#' + event.sequence + ' | start ' + event.bootNumber + ' | ' +
+        eventTime(event.uptimeMs) + ' | kod ' + event.code + ' | ' +
+        (event.severity === 2 ? 'BLAD: ' : event.severity === 1 ? 'UWAGA: ' : '') + event.message;
+      if (event.severity === 2) heading.style.color = '#ad302a';
+      const text = document.createElement('p');
+      text.style.whiteSpace = 'pre-line';
+      const age = value => value === 4294967295 ? 'nie dotyczy' : value + ' ms';
+      text.textContent = [
+        event.hint,
+        'Powtorzenia: ' + event.repeats + '; ostatnie: ' + eventTime(event.lastUptimeMs),
+        'Klient: ' + (event.peer || 'brak') + '; wlasciciel sesji: ' + event.owner,
+        'Pozycja: ' + (event.scaleValid ? event.scale.toFixed(2) : 'brak skalibrowanego odczytu') +
+          '; cel: ' + event.target.toFixed(1) + '; PWM: ' + Math.round(event.pwm * 100 / 255) + '%',
+        'Ruch: ' + (event.moving ? 'tak' : 'nie') + '; Ethernet: ' +
+          (event.ethOnline ? 'ostatnio polaczony' : 'ostatnio rozlaczony') +
+          '; enkoder: ' + (event.sensorOK ? 'OK' : 'BLAD'),
+        'Wiek heartbeat: ' + age(event.heartbeatAgeMs) + '; ostatnie dane TCP: ' + age(event.rxAgeMs),
+        'Modbus: Unit ' + event.unit + ', funkcja ' + event.function + ', adres ' +
+          event.address + ', liczba/wartosc ' + event.countOrValue +
+          '; odebrane bajty ' + event.rxBytes + ', pelne ramki ' + event.frames +
+          ', bajty niepelnej ramki ' + event.bufferedBytes,
+        'I2C 0x36: rejestr 0x' + event.i2cRegister.toString(16) +
+          '; wynik ' + event.i2cTx + ' (' + i2cResult(event.i2cTx) + ')' +
+          '; bajty ' + event.i2cReceived + '/' + event.i2cExpected,
+        'AS5600: ostatni odczyt statusu 0x' + event.encoderStatus.toString(16) +
+          ', blad ' + event.encoderError + ', ostatni raw ' + event.raw + '; wiek poprawnego odczytu ' + age(event.encoderAgeMs),
+        'Etap sieci: ' + event.networkStage + '; etap silnikow: ' + event.controlStage,
+        'Wolna pamiec: ' + event.freeHeap + ' B'
+      ].join('\n');
+      card.append(heading, text);
+      card.style.margin = '14px 0';
+      container.append(card);
+    }
+    if (!data.events.length && !older) container.textContent = 'Brak wpisow.';
+    logBefore = data.nextBefore;
+    document.querySelector('#olderLogs').disabled = !data.hasMore;
+    document.querySelector('#logStorage').textContent =
+      'Zapis NVS: ' + (data.storageOK ? 'OK' : 'BLAD — wpisy moga byc tylko w RAM') +
+      '; oczekujace: ' + data.pending + '; bledy zapisu: ' + data.writeFailures +
+      '; pominiete uszkodzone wpisy: ' + data.corruptRecords;
+    lastHistoryRefresh = Date.now();
+  } catch (error) {
+    document.querySelector('#logStorage').textContent = error.message;
+  } finally { logsBusy = false; }
+}
+document.querySelector('#historyPanel').addEventListener('toggle', () => {
+  if (document.querySelector('#historyPanel').open) loadErrorHistory(false);
+});
+
+setInterval(() => {
+  if (document.querySelector('#historyPanel').open && Date.now() - lastHistoryRefresh > 10000)
+    loadErrorHistory(false);
+}, 10000);
 setInterval(poll, 400);
 poll();
 </script></html>)html";
@@ -664,6 +997,78 @@ void setupWeb() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", html);
   });
+  web.on("/api/logs", HTTP_GET, []() {
+    if (!requireLogin()) return;
+    uint32_t before = 0;
+    if (web.hasArg("before")) {
+      const String value = web.arg("before");
+      char* end = nullptr;
+      before = strtoul(value.c_str(), &end, 10);
+      if (!value.length() || *end != 0) { web.send(400, "text/plain", "Nieprawidlowy numer wpisu."); return; }
+    }
+    const bool download = web.hasArg("download");
+    uint32_t newest;
+    lockMotion();
+    newest = errorJournal.newest;
+    unlockMotion();
+    web.sendHeader("Cache-Control", "no-store");
+    if (download) {
+      web.sendHeader("Content-Disposition", "attachment; filename=klapka-logi.json");
+      web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+      web.send(200, "application/json; charset=utf-8", "");
+      web.sendContent("{\"timeBasis\":\"czas od startu danego uruchomienia, nie data kalendarzowa\",\"events\":[");
+      bool first = true;
+      for (unsigned offset = 0; offset < ERROR_LOG_CAPACITY && newest > offset; ++offset) {
+        ErrorEvent event{};
+        lockMotion();
+        const bool found = errorJournal.copy(newest - offset, event);
+        unlockMotion();
+        if (!found) continue;
+        JsonDocument entry;
+        encodeErrorEvent(entry.to<JsonObject>(), event);
+        String json;
+        serializeJson(entry, json);
+        if (!first) web.sendContent(",");
+        web.sendContent(json);
+        first = false;
+        feedMainWatchdog();
+      }
+      web.sendContent("]}");
+      web.sendContent("");
+      return;
+    }
+    JsonDocument document;
+    document["timeBasis"] = "Numer uruchomienia + czas od jego startu. Brak zegara kalendarzowego.";
+    JsonArray entries = document["events"].to<JsonArray>();
+    unsigned added = 0;
+    uint32_t oldest = 0;
+    bool hasMore = false;
+    for (unsigned offset = 0; offset < ERROR_LOG_CAPACITY && newest > offset; ++offset) {
+      const uint32_t sequence = newest - offset;
+      if (before && sequence >= before) continue;
+      ErrorEvent event{};
+      lockMotion();
+      const bool found = errorJournal.copy(sequence, event);
+      unlockMotion();
+      if (!found) continue;
+      if (added == 8) { hasMore = true; break; }
+      encodeErrorEvent(entries.add<JsonObject>(), event);
+      oldest = sequence;
+      ++added;
+    }
+    document["nextBefore"] = oldest;
+    document["hasMore"] = hasMore;
+    lockMotion();
+    document["storageOK"] = errorJournal.storageReady && errorJournal.writeOK;
+    document["pending"] = errorJournal.pending();
+    document["writeFailures"] = errorJournal.writeFailures;
+    document["corruptRecords"] = errorJournal.corruptRecords;
+    unlockMotion();
+    String json;
+    serializeJson(document, json);
+    web.send(200, "application/json; charset=utf-8", json);
+  });
+
   web.on("/api/status", HTTP_GET, []() {
     if (!requireLogin()) return;
     JsonDocument state;
@@ -678,6 +1083,11 @@ void setupWeb() {
     state["largestBlock"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     state["mainWatchdog"] = mainWatchdog;
     lockMotion();
+    state["logStorageOK"] = errorJournal.storageReady && errorJournal.writeOK;
+    state["logPending"] = errorJournal.pending();
+    state["logWriteFailures"] = errorJournal.writeFailures;
+    state["logCorruptRecords"] = errorJournal.corruptRecords;
+    state["logNewest"] = errorJournal.newest;
     state["controlWatchdog"] = controlWatchdog;
     state["controlAgeMs"] = millis() - lastControlAt;
     state["ethOnline"] = ethOnline;
@@ -697,7 +1107,7 @@ void setupWeb() {
     state["calibrationText"] = calibrationText;
     state["msLeft"] = msPerDegree[0];
     state["msRight"] = msPerDegree[1];
-    state["version"] = "4.2-ethernet";
+    state["version"] = "4.3-ethernet";
     state["fault"] = motionFault;
     state["faultReason"] = motionFaultReason;
     state["faultText"] = motionFaultText;
@@ -733,7 +1143,9 @@ void setupWeb() {
     bool ok = false;
     const char* responseText = "Nieznane polecenie.";
     lockMotion();
+    snprintf(webPeer, sizeof(webPeer), "%s", web.client().remoteIP().toString().c_str());
     if (action == "stop") {
+      journalEvent(0, 214, "Otrzymano polecenie STOP obu napedow przez WWW.", "Zatrzymanie na polecenie operatora, nie blad komunikacji.", -1);
       haltAll();
       responseText = "Zatrzymano oba napedy. Opis ostatniego bledu pozostaje widoczny.";
       ok = true;
@@ -809,6 +1221,8 @@ void setupWeb() {
       else if (!sensorOK) responseText = encoderFaultText();
       else {
         ok = startFlap(destination, WEB_OWNER, web.client().localIP() == ethernetIP);
+        if (ok) journalEvent(0, 211, "Przyjeto polecenie pozycji klapki przez WWW.",
+          "Cel i adres klienta sa w szczegolach.", -1);
         responseText = ok ? "Przyjeto pozycje. Ruch i ewentualny blad sa pokazywane powyzej." : encoderFaultText();
       }
     } else if (action == "tune") {
@@ -853,6 +1267,9 @@ void setupWeb() {
     if (!requireLogin()) return;
     if (!validToken()) { web.send(403, "text/plain", "Odswiez strone OTA."); return; }
     if (uploadAccepted && uploadSucceeded && !uploadFailed) {
+      lockMotion();
+      journalEvent(0, 172, "Plik OTA zapisany i zatwierdzony. Zaplanowano restart.", "Po restarcie sprawdz wersje programu.", -1);
+      unlockMotion();
       rebootPending = true;
       rebootAt = millis();
       web.sendHeader("Connection", "close");
@@ -966,10 +1383,30 @@ void setup() {
       calibrationText = "Wczytano zapisana kalibracje napedu.";
     }
   }
+  const bool rtcTraceValid = rtcLogMagic == TRACE_MAGIC;
+  const uint32_t previousNetStage = rtcTraceValid ? rtcNetworkStage : 0;
+  const uint32_t previousCtrlStage = rtcLogMagic == TRACE_MAGIC ? rtcControlStage : 0;
+  rtcLogMagic = TRACE_MAGIC;
+  rtcNetworkStage = rtcControlStage = 0;
+  errorJournal.begin();
+  journalInitialized = true;
+  char resetHint[192];
+  const esp_reset_reason_t reset = esp_reset_reason();
+  const bool warmTrace = rtcTraceValid && reset != ESP_RST_POWERON && reset != ESP_RST_BROWNOUT &&
+                        previousNetStage <= 9 && previousCtrlStage <= 4;
+  if (warmTrace)
+    snprintf(resetHint, sizeof(resetHint), "Ostatni etap przed restartem: siec=%s; silniki=%s. Slad RTC nie jest pelnym backtrace.",
+      networkStageName(previousNetStage), controlStageName(previousCtrlStage));
+  else snprintf(resetHint, sizeof(resetHint), "Po odlaczeniu zasilania nie da sie ustalic ostatniej instrukcji. Sprawdz wczesniejsze zapisane zdarzenia.");
+  journalEvent(reset == ESP_RST_POWERON || reset == ESP_RST_SW ? 0 : 2,
+               uint16_t(300 + int(reset)), resetReasonText(), resetHint, -1);
+  lastJournalWriteAt = millis() - 500;
+  serviceErrorJournal();
   sensorOK = readEncoder();
   driverReady = pwmOK;
   if (!pwmOK) recordMotionFault(1, 13, "Nie udalo sie uruchomic wyjsc PWM.", "Sprawdz wybor plytki i konfiguracje GPIO. Napedy pozostaja zatrzymane.");
   setupWatchdog();
+  if (!mainWatchdog) journalEvent(2, 171, "Nie udalo sie uruchomic watchdoga zadania sieciowego.", "Sprawdz diagnostyke; automatyczny restart zawieszonego zadania nie jest potwierdzony.", -1);
   if (xTaskCreatePinnedToCore(controlTask, "motion", 8192, nullptr, 2, nullptr, 1) != pdPASS) {
     driverReady = false;
     haltAll();
@@ -988,27 +1425,45 @@ void setup() {
     ArduinoOTA.onStart([]() { beginMaintenance(); Serial.println("Arduino OTA: start."); });
     ArduinoOTA.onProgress([](unsigned int, unsigned int) { feedMainWatchdog(); });
     ArduinoOTA.onEnd([]() { Serial.println("Arduino OTA: gotowe."); });
-    ArduinoOTA.onError([](ota_error_t) { endFailedMaintenance(); Serial.println("Arduino OTA: blad."); });
+    ArduinoOTA.onError([](ota_error_t error) {
+      lockMotion();
+      journalEvent(2, uint16_t(180 + error), "ArduinoOTA zwrocilo blad.",
+        error == OTA_AUTH_ERROR ? "Nieudane uwierzytelnienie OTA." :
+        error == OTA_BEGIN_ERROR ? "Nie udalo sie rozpoczac zapisu OTA." :
+        error == OTA_CONNECT_ERROR ? "Nie udalo sie nawiazac polaczenia OTA." :
+        error == OTA_RECEIVE_ERROR ? "Blad odbioru danych OTA." : "Nie udalo sie zakonczyc OTA.",
+        -1);
+      unlockMotion();
+      endFailedMaintenance();
+      Serial.println("Arduino OTA: blad.");
+    });
   }
-  Serial.println("WT32 L298N + AS5600 v4.2 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
+  Serial.println("WT32 L298N + AS5600 v4.3 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
   Serial.println("AS5600 SDA17 SCL5; L298N IN1=32 IN2=33 IN3=14 IN4=4.");
   Serial.println("Skala 0-10 wymaga zapisania ZERO i TEN. USB 115200: pozycja 0..10, ZERO, TEN, STOP, STATUS.");
 }
 
 void loop() {
+  rtcNetworkStage = 1;
   feedMainWatchdog();
   const bool ethernet = ETH.hasIP() && ETH.linkUp();
   const bool wireless = false; // Wi-Fi deliberately disabled.
+  rtcNetworkStage = 2;
   lockMotion();
   ethOnline = ethernet;
   wifiOnline = wireless;
   const bool busy = maintenance;
   unlockMotion();
+  rtcNetworkStage = 3;
   if (!busy && !rebootPending) serviceNetworkLifecycle(ethernet, wireless);
+  rtcNetworkStage = 4;
   if (!busy && !rebootPending) serviceModbus();
+  rtcNetworkStage = 6;
   serviceSerial();
   serviceWifi();
+  rtcNetworkStage = 7;
   if (otaStarted && !busy && !rebootPending) ArduinoOTA.handle();
+  rtcNetworkStage = 5;
   if (serverStarted && !rebootPending) web.handleClient();
   lockMotion();
   const bool timedOut = maintenance && !rebootPending && millis() - otaLastByte > 30000;
@@ -1021,6 +1476,10 @@ void loop() {
     lockMotion(); haltAll(); unlockMotion();
     ESP.restart();
   }
+  rtcNetworkStage = 8;
+  serviceErrorJournal();
   feedMainWatchdog();
+  rtcNetworkStage = 9;
   delay(1);
 }
+
