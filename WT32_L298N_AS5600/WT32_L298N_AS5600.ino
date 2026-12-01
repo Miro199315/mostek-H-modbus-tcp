@@ -748,7 +748,7 @@ const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta 
 <section><details><summary>Diagnostyka polaczenia</summary><p id="networkDiag" style="white-space:pre-line"></p></details></section><p><a href="/update">Aktualizacja programu OTA</a></p>
 <section>
 <details id="historyPanel"><summary>Historia bledow i zdarzen (pamiec sterownika)</summary>
-<p>Ostatnie 32 wpisy. Numer uruchomienia i czas od startu; bez daty kalendarzowej. Powtarzajace sie zdarzenia sa grupowane. Migawka opisuje pierwsze wystapienie.</p>
+<p>Ostatnie 16 wpisow. Numer uruchomienia i czas od startu; bez daty kalendarzowej. Powtarzajace sie zdarzenia sa grupowane. Migawka opisuje pierwsze wystapienie.</p>
 <button onclick="loadErrorHistory(false)">Odswiez historie</button>
 <button id="olderLogs" onclick="loadErrorHistory(true)" disabled>Starsze wpisy</button>
 <p><a href="/api/logs?download=1">Pobierz pelny dziennik JSON</a></p>
@@ -903,7 +903,7 @@ for (const button of document.querySelectorAll('.jog')) {
 window.addEventListener('blur', endJog);
 document.addEventListener('visibilitychange', () => { if (document.hidden) endJog(); });
 document.querySelector('#stop').addEventListener('pointerdown', endJog);
-let logsBusy = false, logBefore = 0, lastHistoryRefresh = 0;
+let logsBusy = false, logsOlderLoaded = false, logBefore = 0, lastHistoryRefresh = 0;
 function eventTime(ms) {
   const total = Math.floor(ms / 1000);
   return Math.floor(total / 3600) + ' h ' + Math.floor(total % 3600 / 60) + ' min ' +
@@ -920,6 +920,7 @@ async function loadErrorHistory(older) {
     const data = JSON.parse(await requestText('/api/logs' + (older && logBefore ? '?before=' + logBefore : '')));
     const container = document.querySelector('#errorHistory');
     if (!older) container.replaceChildren();
+    logsOlderLoaded = older || false;
     for (const event of data.events) {
       const card = document.createElement('details');
       const heading = document.createElement('summary');
@@ -973,7 +974,8 @@ document.querySelector('#historyPanel').addEventListener('toggle', () => {
 });
 
 setInterval(() => {
-  if (document.querySelector('#historyPanel').open && Date.now() - lastHistoryRefresh > 10000)
+  if (document.querySelector('#historyPanel').open && !logsOlderLoaded &&
+      !document.querySelector('#errorHistory details[open]') && Date.now() - lastHistoryRefresh > 10000)
     loadErrorHistory(false);
 }, 10000);
 setInterval(poll, 400);
