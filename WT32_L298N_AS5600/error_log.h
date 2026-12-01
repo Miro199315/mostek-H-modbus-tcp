@@ -6,7 +6,7 @@
 
 // Fixed-format, bounded journal. Call RAM operations under the motor mutex.
 // Flash write is deliberately split out so it never holds that mutex.
-constexpr unsigned ERROR_LOG_CAPACITY = 32;
+constexpr unsigned ERROR_LOG_CAPACITY = 16;
 constexpr uint32_t ERROR_LOG_MAGIC = 0x464C4731;
 struct ErrorEvent {
   uint32_t magic, sequence, bootId, bootNumber;
@@ -67,7 +67,8 @@ class ErrorJournal {
     event.bootNumber = bootNumber;
     for (unsigned i = 0; i < ERROR_LOG_CAPACITY; ++i) {
       ErrorEvent& old = records[i];
-      if (old.sequence && old.bootId == event.bootId && old.bootNumber == event.bootNumber &&
+      if (event.code != 210 && event.code != 211 && event.code != 214 &&
+          old.sequence && old.bootId == event.bootId && old.bootNumber == event.bootNumber &&
           old.code == event.code && old.owner == event.owner &&
           strcmp(old.peer, event.peer) == 0 && strcmp(old.message, event.message) == 0 &&
           event.uptimeMs >= old.lastUptimeMs && event.uptimeMs - old.lastUptimeMs <= 10000) {
