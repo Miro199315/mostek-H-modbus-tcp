@@ -18,7 +18,7 @@ włączyć rejestrację, która ominęłaby komunikat paniki.
 
 Polecenie CLI (Linux/macOS/Windows z CLI w PATH):
 
-    arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=uart_hal_write_txfifo,--wrap=esp_panic_handler" --output-dir build-uart WT32_L298N_AS5600
+    arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=uart_hal_write_txfifo" --output-dir build-uart WT32_L298N_AS5600
 
 ## Pobranie raportu
 
@@ -48,7 +48,8 @@ która uniemożliwi uruchomienie samego panic handlera, może nie pozostawić ra
 Przekroczenie pojemności jest jawnie oznaczone liczbą odrzuconych bajtów.
 Ostatni poprawny raport NVS pozostaje, gdy nowy jest uszkodzony lub niepełny.
 
-Hooki sprawdzono względem ESP-IDF 5.5 używanego przez Arduino-ESP32 3.3.0:
+Rejestrator korzysta z set_arduino_panic_handler w Arduino, bez podmiany
+wbudowanej obsługi paniki. Przechwytywanie UART sprawdzono względem ESP-IDF 5.5 używanego przez Arduino-ESP32 3.3.0:
 panic.c wysyła tekst przez uart_hal_write_txfifo z uart_hal_iram.c.
 CI sprawdza kompilację i rzeczywiste wywołania hooków w ELF; zapis na fizycznej
 płytce po rzeczywistej awarii pozostaje do potwierdzenia. Ta wersja dodaje

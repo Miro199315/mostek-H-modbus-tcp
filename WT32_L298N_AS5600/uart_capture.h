@@ -5,6 +5,7 @@
 #include <esp_cpu.h>
 #include <esp_system.h>
 #include <esp_app_desc.h>
+#include <esp32-hal.h>
 #include <hal/uart_hal.h>
 #include <soc/uart_struct.h>
 #define UART_RECORD_IRAM IRAM_ATTR
@@ -12,10 +13,10 @@
 #if !CONFIG_IDF_TARGET_ESP32 || !CONFIG_ESP_CONSOLE_UART || CONFIG_ESP_CONSOLE_UART_NUM != 0
 #error "UART crash capture requires ESP32 with IDF panic console on UART0"
 #endif
-// These two linker wraps are mandatory. Without them the build fails, rather
-// than advertising capture while the panic output still bypasses the recorder.
+// The UART linker wrap is mandatory. Arduino already wraps the panic entry
+// and exposes set_arduino_panic_handler; preserve that built-in handler.
 extern "C" void __real_uart_hal_write_txfifo(uart_hal_context_t*,const uint8_t*,uint32_t,uint32_t*);
-extern "C" void __real_esp_panic_handler(void*);
+extern "C" void IRAM_ATTR uart_capture_panic_begin(arduino_panic_info_t*,void*);
 namespace UartCapture {
 RTC_NOINIT_ATTR volatile UartCrashRecord rtc;
 DRAM_ATTR volatile bool panicking=false;
@@ -39,6 +40,7 @@ void begin(){
  const auto* app=esp_app_get_description();
  for(unsigned i=0;i<32;i++)imageSha[i]=app->app_elf_sha256[i];
  storageOK=storage.begin("flap-uart",false);
+ set_arduino_panic_handler(uart_capture_panic_begin,nullptr);
  if(storageOK&&storage.getBytes("last",&saved,sizeof(saved))==sizeof(saved))available=uartRecordValid(saved);
  const auto reason=esp_reset_reason();
  const bool crash=reason==ESP_RST_PANIC||reason==ESP_RST_INT_WDT||reason==ESP_RST_TASK_WDT||reason==ESP_RST_WDT;
@@ -48,6 +50,7 @@ void begin(){
   const auto* src=reinterpret_cast<const volatile uint8_t*>(&rtc);
   for(size_t i=0;i<sizeof(candidate);i++)dst[i]=src[i];
   if(uartRecordValid(candidate)){
+   for(size_t i=candidate.length;i<UART_CRASH_CAPACITY;i++)candidate.text[i]=0;
    saved=candidate;available=true;
    const bool persisted=storageOK&&storage.putBytes("last",&saved,sizeof(saved))==sizeof(saved);
    importFailed=!persisted;
@@ -79,7 +82,7 @@ String report(){
  return out;
 }
 }
-extern "C" void IRAM_ATTR __wrap_esp_panic_handler(void* info){
+extern "C" void IRAM_ATTR uart_capture_panic_begin(arduino_panic_info_t*,void*){
  if(!UartCapture::panicking){
   uartRecordStart(UartCapture::rtc,450,UartCapture::imageSha);
   UartCapture::rtc.bootId=UartCapture::currentBootId;
@@ -87,8 +90,6 @@ extern "C" void IRAM_ATTR __wrap_esp_panic_handler(void* info){
   uartRecordFence();
   UartCapture::panicking=true;
  }
- __real_esp_panic_handler(info);
- UartCapture::panicking=false; // debugger-aware handler can return
 }
 extern "C" void IRAM_ATTR __wrap_uart_hal_write_txfifo(uart_hal_context_t* hal,const uint8_t* buf,uint32_t size,uint32_t* written){
  __real_uart_hal_write_txfifo(hal,buf,size,written);
