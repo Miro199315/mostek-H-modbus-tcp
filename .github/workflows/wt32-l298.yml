@@ -38,6 +38,7 @@ jobs:
           "$tool" -d build/wt32/WT32_L298N_AS5600.ino.elf > build/wt32/disassembly.txt
           python3 wt32-tests/check-uart-hooks.py build/wt32/disassembly.txt
       - name: Upload compiled application
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: wt32-v45-uart-build
