@@ -1,6 +1,12 @@
 # WT32-ETH01 — klapka 0–10, L298N, AS5600, rynna
-Firmware v4.4 Ethernet-only. Ethernet 192.168.1.13/24, brama 192.168.1.1.
+Firmware v4.5 Ethernet-only. Ethernet 192.168.1.13/24, brama 192.168.1.1.
 Wi-Fi wylaczone w tej wersji. Modbus TCP port 502, Unit 1. WWW i OTA port 80.
+
+## Kompilacja v4.5 z zapisem UART
+
+**Ta wersja wymaga dodatkowych opcji linkera.** Zobacz UART_README.md i uruchom
+KOMPILUJ_UART.cmd z wlasnym secrets.h. Zwykly przycisk IDE nie wystarcza.
+Po awarii pobierz /api/uart; zachowaj ELF z wlasnej kompilacji.
 
 ## Podlaczenie — bez zmian
 Numery GPIO, nie numery kolejnych pinow zlacza.
@@ -82,7 +88,7 @@ Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS), min_spiffs.
 Szkic > Eksportuj skompilowany program, a nastepnie otworz
 http://192.168.1.13/update i wgraj WT32_L298N_AS5600.ino.bin.
 Nie wgrywaj merged.bin, bootloader.bin ani partitions.bin przez OTA.
-Po restarcie http://192.168.1.13/ i Ctrl+F5; naglowek ma v4.4 Ethernet.
+Po restarcie http://192.168.1.13/ i Ctrl+F5; naglowek ma v4.5 Ethernet.
 ArduinoOTA rowniez dostepne, host suszarnia-klapka, to samo haslo.
 Pierwsze wgranie i zmiana partycji przez USB-UART.
 OTA zatrzymuje oba napedy; po restarcie nie wznawia ruchu.

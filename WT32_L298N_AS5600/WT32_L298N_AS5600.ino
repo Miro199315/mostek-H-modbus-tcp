@@ -16,6 +16,7 @@
 #include <freertos/task.h>
 #include "motion.h"
 #include "error_log.h"
+#include "uart_capture.h"
 #include <esp_attr.h>
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -35,7 +36,7 @@
 #define DRYER_WIFI_NETWORKS "[]"
 #endif
 
-constexpr uint16_t FIRMWARE_VERSION = 440;
+constexpr uint16_t FIRMWARE_VERSION = 450;
 constexpr unsigned CLIENT_COUNT = 3;
 constexpr int NO_OWNER = -1, WEB_OWNER = 100, USB_OWNER = 101;
 constexpr uint32_t LEASE_MS = 1500;
@@ -776,7 +777,7 @@ void endFailedMaintenance() {
 const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Klapka suszarni</title>
 <style>body{font:17px system-ui;margin:24px auto;padding:0 16px;max-width:600px;background:#f5f6f4;color:#183426}section{background:white;padding:20px;border-radius:12px;margin:16px 0}label{display:block;margin:14px 0}input,button{font:inherit;padding:10px;box-sizing:border-box;max-width:100%}input{width:150px}button{cursor:pointer;margin:4px;background:#1c6042;color:white;border:0;border-radius:6px}#stop{background:#ad302a}#state{white-space:pre-line}#message{min-height:28px}#faultBox{background:#fff0ed;border:2px solid #ad302a;color:#76241d;padding:16px;border-radius:8px;margin-top:16px}#faultBox p{margin:8px 0}#faultDetails{font-size:14px}a{color:#1c6042}</style>
-<h1>Klapka suszarni <small>v4.4 Ethernet</small></h1><section><div id="state">Laczenie...</div>
+<h1>Klapka suszarni <small>v4.5 Ethernet</small></h1><section><div id="state">Laczenie...</div>
 <div id="faultBox" role="alert" hidden><strong id="faultText"></strong><p id="faultHint"></p><p id="faultDetails"></p></div></section>
 <section><label>Pozycja zadana [0–10] <input id="angle" type="number" min="0" max="10" step="0.1" value="5"></label>
 <button onclick="act('move')">Ustaw pozycje</button><button id="stop" onclick="act('stop')">STOP obu napedow</button>
@@ -809,6 +810,8 @@ const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta 
 <button onclick="loadErrorHistory(false)">Odswiez historie</button>
 <button id="olderLogs" onclick="loadErrorHistory(true)" disabled>Starsze wpisy</button>
 <p><a href="/api/logs?download=1">Pobierz pelny dziennik JSON</a></p>
+<p><a href="/api/uart">Pobierz UART / Backtrace</a></p>
+<p>UART v4.5: raport paniki do 4096 bajtow, zapis po automatycznym restarcie. Przed odlaczeniem zasilania zaczekaj na ponowne uruchomienie strony. Zachowaj plik ELF z tej kompilacji.</p>
 <p id="logStorage" role="status"></p><div id="errorHistory"></div>
 </details></section>
 <script>
@@ -1056,6 +1059,12 @@ void setupWeb() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html; charset=utf-8", html);
   });
+  web.on("/api/uart", HTTP_GET, []() {
+    if (!requireLogin()) return;
+    web.sendHeader("Cache-Control", "no-store");
+    web.sendHeader("Content-Disposition", "attachment; filename=klapka-uart.txt");
+    web.send(200, "text/plain; charset=utf-8", UartCapture::report());
+  });
   web.on("/api/logs", HTTP_GET, []() {
     if (!requireLogin()) return;
     uint32_t before = 0;
@@ -1159,6 +1168,10 @@ void setupWeb() {
     state["scaleZeroSaved"] = scaleZeroSaved;
     state["scaleMessage"] = scaleMessage;
     state["sensor"] = encoderFresh();
+    state["uartCapture"] = true;
+    state["uartCrashAvailable"] = UartCapture::available;
+    state["uartCrashBytes"] = UartCapture::available ? UartCapture::saved.length : 0;
+    state["uartStorageOK"] = UartCapture::storageOK && !UartCapture::importFailed;
     state["encoderRecovering"] = encoderRecovering && !motionFault;
     state["encoderFailures"] = encoderFailures;
     state["busResetCount"] = busResetCount;
@@ -1170,7 +1183,7 @@ void setupWeb() {
     state["calibrationText"] = calibrationText;
     state["msLeft"] = msPerDegree[0];
     state["msRight"] = msPerDegree[1];
-    state["version"] = "4.4-ethernet";
+    state["version"] = "4.5-ethernet";
     state["fault"] = motionFault;
     state["faultReason"] = motionFaultReason;
     state["faultText"] = motionFaultText;
@@ -1414,7 +1427,9 @@ void setup() {
   const int pins[] = {FLAP_A, FLAP_B, LIFT_A, LIFT_B};
   for (int pin : pins) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); }
   Serial.begin(115200);
+  UartCapture::begin(); // Persist a previous panic only after reboot, with motors off.
   bootId = esp_random();
+  UartCapture::currentBootId = bootId;
   Serial.println(resetReasonText());
   motionMutex = xSemaphoreCreateMutex();
   if (!motionMutex) { Serial.println("Blad mutex. Napedy wylaczone."); for (;;) delay(1000); }
@@ -1500,12 +1515,13 @@ void setup() {
       Serial.println("Arduino OTA: blad.");
     });
   }
-  Serial.println("WT32 L298N + AS5600 v4.4 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
+  Serial.println("WT32 L298N + AS5600 v4.5 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
   Serial.println("AS5600 SDA17 SCL5; L298N IN1=32 IN2=33 IN3=14 IN4=4.");
   Serial.println("Skala 0-10 wymaga zapisania ZERO i TEN. USB 115200: pozycja 0..10, ZERO, TEN, STOP, STATUS.");
 }
 
 void loop() {
+  UartCapture::lastLoopMs = millis();
   rtcNetworkStage = 1;
   feedMainWatchdog();
   const bool ethernet = ETH.hasIP() && ETH.linkUp();
