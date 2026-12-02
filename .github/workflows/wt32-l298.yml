@@ -1,0 +1,49 @@
+name: Build WT32 L298N AS5600
+on:
+  push:
+    branches: [wt32-l298n-as5600-20261123]
+  pull_request:
+    paths:
+      - 'WT32_L298N_AS5600/**'
+      - '.github/workflows/wt32-l298.yml'
+      - 'wt32-tests/**'
+      - 'arduino-library/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test motion recovery and completion
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Iwt32-tests/stubs wt32-tests/motion-recovery.cpp -o /tmp/wt32-motion-test
+          /tmp/wt32-motion-test
+          g++ -std=c++17 -Wall -Wextra -fsanitize=undefined wt32-tests/uart-record.cpp -o /tmp/wt32-uart-test
+          /tmp/wt32-uart-test
+          node wt32-tests/web-heartbeat.mjs
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned ESP32 core and library
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.0
+          arduino-cli lib install ArduinoJson@7.4.2
+          mkdir -p ~/Arduino/libraries
+          cp -R arduino-library/WT32UartCapture ~/Arduino/libraries/
+      - name: Compile WT32 module
+        run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings all --output-dir build/wt32 WT32_L298N_AS5600
+      - name: Verify panic hooks in compiled ELF
+        run: |
+          tool=$(find ~/.arduino15/packages/esp32/tools -name xtensa-esp32-elf-objdump -type f | head -1)
+          test -n "$tool"
+          "$tool" -d build/wt32/WT32_L298N_AS5600.ino.elf > build/wt32/disassembly.txt
+          python3 wt32-tests/check-uart-hooks.py build/wt32/disassembly.txt
+      - name: Upload compiled application
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wt32-v46-tolerant-build
+          path: build/wt32/*
