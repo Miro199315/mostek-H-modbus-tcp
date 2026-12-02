@@ -15,6 +15,7 @@
 #endif
 // The UART linker wrap is mandatory. Arduino already wraps the panic entry
 // and exposes set_arduino_panic_handler; preserve that built-in handler.
+extern "C" void IRAM_ATTR __wrap_uart_hal_write_txfifo(uart_hal_context_t*,const uint8_t*,uint32_t,uint32_t*);
 extern "C" void __real_uart_hal_write_txfifo(uart_hal_context_t*,const uint8_t*,uint32_t,uint32_t*);
 extern "C" void IRAM_ATTR uart_capture_panic_begin(arduino_panic_info_t*,void*);
 namespace UartCapture {
@@ -37,6 +38,8 @@ inline IRAM_ATTR __attribute__((always_inline)) void record(const uint8_t* p,uin
  }
 }
 void begin(){
+ // Keep this reference even with section GC: absent linker wrapping must fail.
+ __asm__ __volatile__("" :: "r"(&__wrap_uart_hal_write_txfifo) : "memory");
  const auto* app=esp_app_get_description();
  for(unsigned i=0;i<32;i++)imageSha[i]=app->app_elf_sha256[i];
  storageOK=storage.begin("flap-uart",false);

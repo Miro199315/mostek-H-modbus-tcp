@@ -1,0 +1,1 @@
+This valid empty archive contains no executable code. Arduino applies library ldflags from the precompiled target folder. The source anchor is still compiled normally (precompiled=true, not full). The UART recorder itself remains in the sketch.
