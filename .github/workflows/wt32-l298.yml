@@ -22,6 +22,7 @@ jobs:
           /tmp/wt32-motion-test
           g++ -std=c++17 -Wall -Wextra -fsanitize=undefined wt32-tests/uart-record.cpp -o /tmp/wt32-uart-test
           /tmp/wt32-uart-test
+          node wt32-tests/web-heartbeat.mjs
       - uses: arduino/setup-arduino-cli@v2
       - name: Install pinned ESP32 core and library
         run: |
@@ -44,5 +45,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: wt32-v45-uart-build
+          name: wt32-v46-tolerant-build
           path: build/wt32/*

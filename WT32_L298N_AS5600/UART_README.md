@@ -1,4 +1,4 @@
-# WT32 v4.5 — zapis UART i Backtrace
+# WT32 v4.6 — zapis UART i Backtrace
 
 Ta aktualizacja dotyczy klapki WT32 pod 192.168.1.13, nie odbiornika suszarni.
 Pinout, kalibracja 0–10, Wi-Fi wyłączone i mechanizmy zatrzymania pozostają.
@@ -24,7 +24,7 @@ innych projektów. Biblioteka jest używana tylko w szkicach, które ją dołąc
 
 ## Pobranie raportu
 
-Po wgraniu nagłówek strony ma v4.5 Ethernet. W historii zdarzeń kliknij
+Po wgraniu nagłówek strony ma v4.6 Ethernet. W historii zdarzeń kliknij
 „Pobierz UART / Backtrace”. Adres: http://192.168.1.13/api/uart, ten sam login i hasło.
 Po następnym samoczynnym restarcie zaczekaj, aż strona ponownie odpowie,
 i pobierz raport przed odłączaniem zasilania.
@@ -56,3 +56,5 @@ panic.c wysyła tekst przez uart_hal_write_txfifo z uart_hal_iram.c.
 CI sprawdza kompilację i rzeczywiste wywołania hooków w ELF; zapis na fizycznej
 płytce po rzeczywistej awarii pozostaje do potwierdzenia. Ta wersja dodaje
 diagnostykę; nie deklaruje usunięcia przyczyny wcześniejszego watchdoga.
+
+W v4.6 UART RX nie wykonuje komend. Wyjście TX i zapis paniki pozostają aktywne.

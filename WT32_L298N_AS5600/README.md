@@ -1,5 +1,5 @@
 # WT32-ETH01 — klapka 0–10, L298N, AS5600, rynna
-Firmware v4.5 Ethernet-only. Ethernet 192.168.1.13/24, brama 192.168.1.1.
+Firmware v4.6 Ethernet-only. Ethernet 192.168.1.13/24, brama 192.168.1.1.
 Wi-Fi wylaczone w tej wersji. Modbus TCP port 502, Unit 1. WWW i OTA port 80.
 
 ## Kompilacja v4.5 z zapisem UART
@@ -89,7 +89,7 @@ Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS), min_spiffs.
 Szkic > Eksportuj skompilowany program, a nastepnie otworz
 http://192.168.1.13/update i wgraj WT32_L298N_AS5600.ino.bin.
 Nie wgrywaj merged.bin, bootloader.bin ani partitions.bin przez OTA.
-Po restarcie http://192.168.1.13/ i Ctrl+F5; naglowek ma v4.5 Ethernet.
+Po restarcie http://192.168.1.13/ i Ctrl+F5; naglowek ma v4.6 Ethernet.
 ArduinoOTA rowniez dostepne, host suszarnia-klapka, to samo haslo.
 Pierwsze wgranie i zmiana partycji przez USB-UART.
 OTA zatrzymuje oba napedy; po restarcie nie wznawia ruchu.
@@ -122,7 +122,7 @@ a nie stopnie. Rejestry rynny pozostaja bez zmian.
 
 Przyklad po kalibracji: FC16 adres6 wartosci [75,1] ustawia klapke na 7,5.
 Zapisuj rejestr13 co 500 ms w tej samej sesji az do konca ruchu.
-Odczyt statusu nie odnawia heartbeat. Limit 1500 ms; zamkniecie sesji lub
+Odczyt statusu nie odnawia heartbeat. Limit klapki 10000 ms (rynna nadal 1500 ms); zamkniecie sesji lub
 utrata sieci zatrzymuje nalezacy do niej ruch. WWW odnawia swoj ruch co 400 ms.
 Kalibracja obu koncow i zadawanie pozycji sa tez dostepne z WWW i USB.
 
@@ -312,3 +312,26 @@ Limit 16 szczegolowych rekordow dobrano do standardowej partycji NVS 20 KB w min
 Kalibracja i hasła pozostają w NVS. Ręczne ustawianie bez enkodera pozostaje
 osobnym trybem z dotychczasowym limitem czasu. Nowa logika nie naprawi
 spadków zasilania ani zakłóceń na przewodach.
+
+
+## v4.6 — tolerancja komunikacji i sterowanie WWW
+
+Heartbeat klapki: 10 s; heartbeat rynny pozostaje 1,5 s. Ręczne przytrzymanie
+LEWO/PRAWO nadal wymaga odnowienia co 500 ms, limit jednego testu 10 s.
+Przy utracie linku lub zamknięciu sesji napęd nadal się zatrzymuje.
+
+Strona WWW odświeża heartbeat niezależnie od pobierania statusu (co 400 ms).
+Powolna odpowiedź statusu nie zatrzymuje wysyłania heartbeat. Jeden heartbeat
+naraz, timeout 1 s; zwykłe zapytania mają timeout do 5 s. Status co 1 s.
+
+UART0 jest wyjściem diagnostycznym. RX0/GPIO3 ma podciąganie i komendy
+szeregowe są wyłączone: przypadkowe dane nie uruchomią ruchu ani kalibracji.
+Kalibracja i sterowanie pozostają dostępne z WWW i Modbus.
+
+Odbiornik suszarni wymaga równoległej poprawki: odpowiedź WT32 do 4 s,
+ponawianie utraconego połączenia do 30 s po potwierdzonym postoju lub 15 s przy ruchu/niepewnej pozycji. W tym czasie nie ma nowej zgody
+rozpalania, faza klapki jest wstrzymana. Po odzyskaniu świeżej pozycji można
+ponowić własne polecenie; automatycznie kasowane są wyłącznie zatrzymane
+błędy kategorii komunikacji. Błąd enkodera, mechaniki, kalibracji lub obcy ruch
+nie są ignorowane. Po przekroczeniu właściwego limitu pozostaje dotychczasowy alarm.
+To tolerancja krótkich przerw, bez deklaracji naprawienia zawieszania CPU.

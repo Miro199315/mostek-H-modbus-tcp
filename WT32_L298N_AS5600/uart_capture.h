@@ -63,7 +63,7 @@ void begin(){
 }
 String report(){
  String out;out.reserve(6000);
- out+="WT32 UART / Backtrace\nFirmware rejestratora: 450 (v4.5)\n";
+ out+="WT32 UART / Backtrace\nFirmware rejestratora: 460 (v4.6)\n";
  out+="Zapis NVS: ";out+=storageOK?"dostepny\n":"niedostepny\n";
  if(importFailed)out+="UWAGA: nie udalo sie zweryfikowac lub utrwalic raportu RTC; nie odlaczaj zasilania przed pobraniem.\n";
  if(available){
@@ -87,7 +87,7 @@ String report(){
 }
 extern "C" void IRAM_ATTR uart_capture_panic_begin(arduino_panic_info_t*,void*){
  if(!UartCapture::panicking){
-  uartRecordStart(UartCapture::rtc,450,UartCapture::imageSha);
+  uartRecordStart(UartCapture::rtc,460,UartCapture::imageSha);
   UartCapture::rtc.bootId=UartCapture::currentBootId;
   UartCapture::rtc.lastLoopMs=UartCapture::lastLoopMs;
   uartRecordFence();

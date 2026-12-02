@@ -19,6 +19,7 @@
 #include "error_log.h"
 #include "uart_capture.h"
 #include <esp_attr.h>
+#include <driver/gpio.h>
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -37,10 +38,11 @@
 #define DRYER_WIFI_NETWORKS "[]"
 #endif
 
-constexpr uint16_t FIRMWARE_VERSION = 450;
+constexpr uint16_t FIRMWARE_VERSION = 460;
 constexpr unsigned CLIENT_COUNT = 3;
 constexpr int NO_OWNER = -1, WEB_OWNER = 100, USB_OWNER = 101;
-constexpr uint32_t LEASE_MS = 1500;
+constexpr uint32_t FLAP_LEASE_MS = 10000;
+constexpr uint32_t LIFT_LEASE_MS = 1500;
 const IPAddress ethernetIP(192,168,1,13), gatewayIP(192,168,1,1), subnet(255,255,255,0);
 SemaphoreHandle_t motionMutex;
 bool driverReady = false, maintenance = false;
@@ -125,7 +127,7 @@ const char* networkStageName(uint32_t stage) {
     case 3: return "odtwarzanie serwerow";
     case 4: return "obsluga Modbus TCP";
     case 5: return "obsluga HTTP";
-    case 6: return "USB Serial";
+    case 6: return "diagnostyka UART TX";
     case 7: return "Arduino OTA";
     case 8: return "zapis dziennika NVS";
     case 9: return "koniec obiegu / odpoczynek";
@@ -350,11 +352,11 @@ void controlTask(void*) {
       haltAll();
     } else {
       if (moving && flapOwner != USB_OWNER &&
-          (flapOwner == NO_OWNER || !ownerOnline(flapUsesEthernet) || now - flapAt > LEASE_MS)) {
+          (flapOwner == NO_OWNER || !ownerOnline(flapUsesEthernet) || now - flapAt > FLAP_LEASE_MS)) {
         if (!ownerOnline(flapUsesEthernet)) {
           recordMotionFault(2, 9, "Utracono polaczenie sieciowe sterujace klapka.", "Sprawdz kabel Ethernet lub polaczenie Wi-Fi. Po odzyskaniu polaczenia wyslij nowe polecenie.");
         } else {
-          recordMotionFault(2, 10, "Brak odswiezania polecenia przez 1,5 sekundy.", "Pozostaw strone sterowania otwarta. Klient Modbus powinien zapisywac rejestr 13 co 500 ms w tej samej sesji.");
+          recordMotionFault(2, 10, "Brak odswiezania polecenia klapki przez 10 sekund.", "Pozostaw strone sterowania otwarta. Klient Modbus powinien zapisywac rejestr 13 co 500 ms w tej samej sesji.");
         }
         stopFlap();
         flapOwner = NO_OWNER;
@@ -362,7 +364,7 @@ void controlTask(void*) {
       updateFlap(now);
       if (!moving) flapOwner = NO_OWNER;
       if (liftOwner != NO_OWNER &&
-          (!ownerOnline(liftUsesEthernet) || now - liftAt > LEASE_MS)) haltLift(true);
+          (!ownerOnline(liftUsesEthernet) || now - liftAt > LIFT_LEASE_MS)) haltLift(true);
       if (liftArmed && liftCommand && liftPwm) {
         if (previousLift && liftCommand != previousLift && now - liftOffAt < 700) {
           stopLift();
@@ -778,7 +780,7 @@ void endFailedMaintenance() {
 const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Klapka suszarni</title>
 <style>body{font:17px system-ui;margin:24px auto;padding:0 16px;max-width:600px;background:#f5f6f4;color:#183426}section{background:white;padding:20px;border-radius:12px;margin:16px 0}label{display:block;margin:14px 0}input,button{font:inherit;padding:10px;box-sizing:border-box;max-width:100%}input{width:150px}button{cursor:pointer;margin:4px;background:#1c6042;color:white;border:0;border-radius:6px}#stop{background:#ad302a}#state{white-space:pre-line}#message{min-height:28px}#faultBox{background:#fff0ed;border:2px solid #ad302a;color:#76241d;padding:16px;border-radius:8px;margin-top:16px}#faultBox p{margin:8px 0}#faultDetails{font-size:14px}a{color:#1c6042}</style>
-<h1>Klapka suszarni <small>v4.5 Ethernet</small></h1><section><div id="state">Laczenie...</div>
+<h1>Klapka suszarni <small>v4.6 Ethernet</small></h1><section><div id="state">Laczenie...</div>
 <div id="faultBox" role="alert" hidden><strong id="faultText"></strong><p id="faultHint"></p><p id="faultDetails"></p></div></section>
 <section><label>Pozycja zadana [0–10] <input id="angle" type="number" min="0" max="10" step="0.1" value="5"></label>
 <button onclick="act('move')">Ustaw pozycje</button><button id="stop" onclick="act('stop')">STOP obu napedow</button>
@@ -812,7 +814,7 @@ const char CONTROL_PAGE[] PROGMEM = R"html(<!doctype html><html lang="pl"><meta 
 <button id="olderLogs" onclick="loadErrorHistory(true)" disabled>Starsze wpisy</button>
 <p><a href="/api/logs?download=1">Pobierz pelny dziennik JSON</a></p>
 <p><a href="/api/uart">Pobierz UART / Backtrace</a></p>
-<p>UART v4.5: raport paniki do 4096 bajtow, zapis po automatycznym restarcie. Przed odlaczeniem zasilania zaczekaj na ponowne uruchomienie strony. Zachowaj plik ELF z tej kompilacji.</p>
+<p>UART v4.6: raport paniki do 4096 bajtow, zapis po automatycznym restarcie. Przed odlaczeniem zasilania zaczekaj na ponowne uruchomienie strony. Zachowaj plik ELF z tej kompilacji.</p>
 <p id="logStorage" role="status"></p><div id="errorHistory"></div>
 </details></section>
 <script>
@@ -821,9 +823,9 @@ let alive = false;
 let busy = false;
 let loaded = false;
 let loadedBootId = null;
-async function requestText(url, options = {}) {
+async function requestText(url, options = {}, timeoutMs = 5000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {...options, signal: controller.signal});
     const body = await response.text();
@@ -836,7 +838,7 @@ async function requestText(url, options = {}) {
     if (!response.ok) throw Error(body || 'Blad odpowiedzi sterownika.');
     return body;
   } catch (error) {
-    if (error.name === 'AbortError') throw Error('Brak odpowiedzi przez 2 s. Ponawiam polaczenie...');
+    if (error.name === 'AbortError') throw Error('Brak odpowiedzi w wymaganym czasie. Ponawiam polaczenie...');
     throw error;
   } finally {
     clearTimeout(timer);
@@ -852,10 +854,11 @@ async function post(action, extra = {}) {
     speed: document.querySelector('#speed').value,
     accel: document.querySelector('#accel').value
   });
-  return requestText('/api/control', {method: 'POST', body: data});
+  return requestText('/api/control', {method: 'POST', body: data}, action === 'heartbeat' || action === 'stop' ? 1000 : 5000);
 }
 
 async function act(action) {
+  if (action === 'stop') alive = false;
   try {
     document.querySelector('#message').textContent = await post(action);
     if (['move', 'calleft', 'calright'].includes(action)) alive = true;
@@ -866,11 +869,18 @@ async function act(action) {
   }
 }
 
+let heartbeatBusy = false;
+async function maintainHeartbeat() {
+  if (!alive || heartbeatBusy) return;
+  heartbeatBusy = true;
+  try { await post('heartbeat'); }
+  catch (error) { document.querySelector('#message').textContent = error.message; }
+  finally { heartbeatBusy = false; }
+}
 async function poll() {
   if (busy) return;
   busy = true;
   try {
-    if (alive) await post('heartbeat');
     const state = JSON.parse(await requestText('/api/status', {cache: 'no-store'}));
     if (loadedBootId !== null && loadedBootId !== state.bootId) {
       alive = false;
@@ -1039,7 +1049,8 @@ setInterval(() => {
       !document.querySelector('#errorHistory details[open]') && Date.now() - lastHistoryRefresh > 10000)
     loadErrorHistory(false);
 }, 10000);
-setInterval(poll, 400);
+setInterval(maintainHeartbeat, 400);
+setInterval(poll, 1000);
 poll();
 </script></html>)html";
 
@@ -1184,7 +1195,7 @@ void setupWeb() {
     state["calibrationText"] = calibrationText;
     state["msLeft"] = msPerDegree[0];
     state["msRight"] = msPerDegree[1];
-    state["version"] = "4.5-ethernet";
+    state["version"] = "4.6-ethernet";
     state["fault"] = motionFault;
     state["faultReason"] = motionFaultReason;
     state["faultText"] = motionFaultText;
@@ -1429,6 +1440,7 @@ void setup() {
   const int pins[] = {FLAP_A, FLAP_B, LIFT_A, LIFT_B};
   for (int pin : pins) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); }
   Serial.begin(115200);
+  gpio_pullup_en(GPIO_NUM_3); // Quiet RX0 without detaching the UART peripheral.
   UartCapture::begin(); // Persist a previous panic only after reboot, with motors off.
   bootId = esp_random();
   UartCapture::currentBootId = bootId;
@@ -1517,9 +1529,9 @@ void setup() {
       Serial.println("Arduino OTA: blad.");
     });
   }
-  Serial.println("WT32 L298N + AS5600 v4.5 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
+  Serial.println("WT32 L298N + AS5600 v4.6 Ethernet / 192.168.1.13:502 unit 1 / WWW i OTA port 80");
   Serial.println("AS5600 SDA17 SCL5; L298N IN1=32 IN2=33 IN3=14 IN4=4.");
-  Serial.println("Skala 0-10 wymaga zapisania ZERO i TEN. USB 115200: pozycja 0..10, ZERO, TEN, STOP, STATUS.");
+  Serial.println("Skala 0-10: kalibracja przez WWW. UART 115200 tylko do diagnostyki TX; komendy RX wylaczone.");
 }
 
 void loop() {
@@ -1545,7 +1557,7 @@ void loop() {
   rtcNetworkStage = 4;
   if (!busy && !rebootPending) serviceModbus();
   rtcNetworkStage = 6;
-  serviceSerial();
+  // UART TX stays available for logs/panic capture. RX commands are disabled.
   serviceWifi();
   rtcNetworkStage = 7;
   if (otaStarted && !busy && !rebootPending) ArduinoOTA.handle();
@@ -1568,4 +1580,5 @@ void loop() {
   rtcNetworkStage = 9;
   delay(1);
 }
+
 
