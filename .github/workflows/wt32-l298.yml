@@ -1,5 +1,7 @@
 name: Build WT32 L298N AS5600
 on:
+  push:
+    branches: [wt32-l298n-as5600-20261123]
   pull_request:
     paths:
       - 'WT32_L298N_AS5600/**'
