@@ -4,8 +4,9 @@ Wi-Fi wylaczone w tej wersji. Modbus TCP port 502, Unit 1. WWW i OTA port 80.
 
 ## Kompilacja v4.5 z zapisem UART
 
-**Ta wersja wymaga dodatkowych opcji linkera.** Zobacz UART_README.md i uruchom
-KOMPILUJ_UART.cmd z wlasnym secrets.h. Zwykly przycisk IDE nie wystarcza.
+**Kompilacja przez Arduino IDE:** zainstaluj dolaczona biblioteke WT32UartCapture.zip,
+otworz szkic i dodaj wlasny secrets.h. Zobacz UART_README.md. Biblioteka sama
+dodaje opcje linkera; uzywaj zwyklego przycisku Weryfikuj lub Eksportuj program.
 Po awarii pobierz /api/uart; zachowaj ELF z wlasnej kompilacji.
 
 ## Podlaczenie — bez zmian

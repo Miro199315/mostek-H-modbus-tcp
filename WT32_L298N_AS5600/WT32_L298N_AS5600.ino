@@ -1,5 +1,6 @@
 // WT32-ETH01, L298N, AS5600. Arduino-ESP32 3.x + ArduinoJson 7.x.
 #include <Arduino.h>
+#include <WT32UartCapture.h>
 #include <Network.h>
 #include <ETH.h>
 #include <WiFi.h>
@@ -1424,6 +1425,7 @@ void serviceSerial() {
 }
 
 void setup() {
+  wt32_uart_capture_link_anchor();
   const int pins[] = {FLAP_A, FLAP_B, LIFT_A, LIFT_B};
   for (int pin : pins) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); }
   Serial.begin(115200);

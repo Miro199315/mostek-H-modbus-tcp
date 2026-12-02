@@ -3,22 +3,24 @@
 Ta aktualizacja dotyczy klapki WT32 pod 192.168.1.13, nie odbiornika suszarni.
 Pinout, kalibracja 0–10, Wi-Fi wyłączone i mechanizmy zatrzymania pozostają.
 
-## Kompilacja z własnym hasłem
+## Kompilacja zwykłym przyciskiem Arduino IDE
 
-1. Skopiuj swój dotychczasowy secrets.h do tego folderu.
-2. W Arduino zainstaluj ESP32 core 3.3.0 oraz ArduinoJson 7.4.2.
-3. Na Windows zamknij kompilowanie w IDE i uruchom KOMPILUJ_UART.cmd.
-   Skrypt używa arduino-cli z Arduino IDE 2 lub PATH; nie zmienia globalnych plików Arduino.
-4. Z folderu build-uart przez stronę /update wgraj WYŁĄCZNIE
-   WT32_L298N_AS5600.ino.bin. Zachowaj plik .ino.elf z tej samej kompilacji.
+1. Rozpakuj pełną paczkę. Nie otwieraj szkicu bezpośrednio wewnątrz ZIP.
+2. W Arduino IDE: Szkic -> Dołącz bibliotekę -> Dodaj bibliotekę .ZIP.
+   Wybierz WT32UartCapture.zip dołączony do paczki. To jednorazowa instalacja.
+   Alternatywnie skopiuj arduino-library/WT32UartCapture z repozytorium do
+   folderu libraries w lokalizacji szkicownika Arduino.
+3. Otwórz WT32_L298N_AS5600/WT32_L298N_AS5600.ino i skopiuj do tego folderu
+   swój dotychczasowy secrets.h.
+4. Płytka ESP32 Dev Module, core ESP32 3.3.0, ArduinoJson 7.4.2,
+   Flash 4MB, PSRAM Disabled, Minimal SPIFFS (min_spiffs) z OTA.
+5. Użyj zwykłego przycisku Weryfikuj albo Szkic -> Eksportuj skompilowany program.
+6. Przez stronę /update wgraj WYŁĄCZNIE WT32_L298N_AS5600.ino.bin.
+   Zachowaj plik .ino.elf z tej samej kompilacji.
 
-Zwykły przycisk kompilacji IDE nie dodaje potrzebnych opcji linkera.
-Wersja bez tych opcji celowo nie przejdzie linkowania zamiast pozornie
-włączyć rejestrację, która ominęłaby komunikat paniki.
-
-Polecenie CLI (Linux/macOS/Windows z CLI w PATH):
-
-    arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=uart_hal_write_txfifo" --output-dir build-uart WT32_L298N_AS5600
+Biblioteka automatycznie dodaje wymaganą opcję linkera. Nie uruchamiaj
+starych KOMPILUJ_UART.cmd/.ps1. Nie trzeba zmieniać platform.txt ani ustawień
+innych projektów. Biblioteka jest używana tylko w szkicach, które ją dołączają.
 
 ## Pobranie raportu
 
